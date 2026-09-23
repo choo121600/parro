@@ -1,0 +1,41 @@
+## Parro self-host stack (Docker Compose, single node) — spec §13/§20, ADR-2/ADR-3.
+## `cp .env.example .env` then `docker compose up`.
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: ../deploy/docker/backend.Dockerfile
+    env_file: .env
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:////data/parro.db
+    volumes:
+      - parro-sqlite:/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      - livekit
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: ../deploy/docker/frontend.Dockerfile
+    environment:
+      VITE_BACKEND_URL: http://localhost:8000
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+
+  # Self-hosted media server for 1:N WebRTC audio broadcast (ADR-2).
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --dev --bind 0.0.0.0
+    env_file: .env
+    ports:
+      - "7880:7880"       # WS/HTTP
+      - "7881:7881"       # TCP RTC
+      - "7882:7882/udp"   # UDP RTC
+
+volumes:
+  parro-sqlite:
