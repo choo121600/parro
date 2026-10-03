@@ -1,0 +1,116 @@
+name: parro-production
+
+services:
+  backend:
+    restart: unless-stopped
+    build:
+      context: ./backend
+      dockerfile: ../deploy/docker/backend.Dockerfile
+    command: ["python", "-m", "app.production"]
+    environment:
+      DATABASE_URL: sqlite+aiosqlite:////data/parro.db
+      PARRO_DB_PATH: /data/parro.db
+      PARRO_APP_DOMAIN: ${PARRO_APP_DOMAIN:?PARRO_APP_DOMAIN is required}
+      PARRO_MEDIA_DOMAIN: ${PARRO_MEDIA_DOMAIN:?PARRO_MEDIA_DOMAIN is required}
+      PARRO_TURN_DOMAIN: ${PARRO_TURN_DOMAIN:?PARRO_TURN_DOMAIN is required}
+      PARRO_PUBLIC_URL: ${PARRO_PUBLIC_URL:?PARRO_PUBLIC_URL must be the HTTPS app origin}
+      PARRO_LIVEKIT_PUBLIC_URL: ${PARRO_LIVEKIT_PUBLIC_URL:?PARRO_LIVEKIT_PUBLIC_URL must be the WSS media origin}
+      PARRO_PUBLIC_IP: ${PARRO_PUBLIC_IP:?PARRO_PUBLIC_IP is required}
+      PARRO_SQLITE_VOLUME: ${PARRO_SQLITE_VOLUME:?PARRO_SQLITE_VOLUME must name an existing Docker volume}
+      PARRO_TURN_CERT_DIRECTORY: ${PARRO_TURN_CERT_DIRECTORY:?PARRO_TURN_CERT_DIRECTORY is required}
+      PARRO_ADMIN_USERNAME: ${PARRO_ADMIN_USERNAME:?PARRO_ADMIN_USERNAME is required}
+      PARRO_ADMIN_PASSWORD_HASH: ${PARRO_ADMIN_PASSWORD_HASH:?PARRO_ADMIN_PASSWORD_HASH is required}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY is required}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
+      PARRO_HTTP_PORT: ${PARRO_HTTP_PORT:-43080}
+      PARRO_HTTPS_PORT: ${PARRO_HTTPS_PORT:-43443}
+      PARRO_RTC_TCP_PORT: ${PARRO_RTC_TCP_PORT:-43781}
+      PARRO_RTC_UDP_PORT: ${PARRO_RTC_UDP_PORT:-43782}
+      PARRO_TURN_UDP_PORT: ${PARRO_TURN_UDP_PORT:-43784}
+      PARRO_TURN_TLS_PORT: ${PARRO_TURN_TLS_PORT:-43785}
+      LIVEKIT_URL: ws://livekit:7880
+    volumes:
+      - sqlite:/data
+    healthcheck:
+      # This checks process liveness only. Production credentials are validated before Uvicorn starts.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  frontend:
+    restart: unless-stopped
+    build:
+      context: ./frontend
+      dockerfile: ../deploy/docker/frontend.production.Dockerfile
+    environment:
+      PARRO_APP_DOMAIN: ${PARRO_APP_DOMAIN:?PARRO_APP_DOMAIN is required}
+      PARRO_MEDIA_DOMAIN: ${PARRO_MEDIA_DOMAIN:?PARRO_MEDIA_DOMAIN is required}
+      ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
+    ports:
+      - "${PARRO_HTTP_PORT:-43080}:80/tcp"
+      - "${PARRO_HTTPS_PORT:-43443}:443/tcp"
+      - "${PARRO_HTTPS_PORT:-43443}:443/udp"
+    volumes:
+      - type: bind
+        source: ./deploy/Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+        bind:
+          create_host_path: false
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+
+  livekit:
+    restart: unless-stopped
+    image: livekit/livekit-server:v1.13.7
+    command: ["--node-ip", "${PARRO_PUBLIC_IP:?PARRO_PUBLIC_IP is required}"]
+    environment:
+      LIVEKIT_CONFIG: |-
+        port: 7880
+        logging:
+          level: info
+        bind_addresses:
+          - 0.0.0.0
+        rtc:
+          tcp_port: ${PARRO_RTC_TCP_PORT:-43781}
+          udp_port: "${PARRO_RTC_UDP_PORT:-43782}"
+          use_external_ip: false
+        turn:
+          enabled: true
+          domain: ${PARRO_TURN_DOMAIN:?PARRO_TURN_DOMAIN is required}
+          tls_port: ${PARRO_TURN_TLS_PORT:-43785}
+          udp_port: ${PARRO_TURN_UDP_PORT:-43784}
+          cert_file: /certs/fullchain.pem
+          key_file: /certs/privkey.pem
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required}: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
+    ports:
+      - "${PARRO_RTC_TCP_PORT:-43781}:${PARRO_RTC_TCP_PORT:-43781}/tcp"
+      - "${PARRO_RTC_UDP_PORT:-43782}:${PARRO_RTC_UDP_PORT:-43782}/udp"
+      - "${PARRO_TURN_UDP_PORT:-43784}:${PARRO_TURN_UDP_PORT:-43784}/udp"
+      - "${PARRO_TURN_TLS_PORT:-43785}:${PARRO_TURN_TLS_PORT:-43785}/tcp"
+    volumes:
+      - type: bind
+        source: ${PARRO_TURN_CERT_DIRECTORY:?PARRO_TURN_CERT_DIRECTORY is required}
+        target: /certs
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  sqlite:
+    external: true
+    name: ${PARRO_SQLITE_VOLUME:?PARRO_SQLITE_VOLUME must name an existing Docker volume}
+  caddy-data:
+  caddy-config:

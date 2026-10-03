@@ -9,10 +9,12 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: sqlite+aiosqlite:////data/parro.db
+      PARRO_WEB_ORIGIN: http://localhost:${PARRO_WEB_PORT:-43173}
+      PARRO_LIVEKIT_PUBLIC_URL: ${PARRO_LIVEKIT_PUBLIC_URL:-ws://localhost:${PARRO_LIVEKIT_PORT:-43780}}
     volumes:
       - parro-sqlite:/data
     ports:
-      - "8000:8000"
+      - "${PARRO_API_PORT:-43800}:8000"
     depends_on:
       - livekit
 
@@ -21,21 +23,26 @@ services:
       context: ./frontend
       dockerfile: ../deploy/docker/frontend.Dockerfile
     environment:
-      VITE_BACKEND_URL: http://localhost:8000
+      PARRO_API_UPSTREAM: http://backend:8000
     ports:
-      - "5173:5173"
+      - "${PARRO_WEB_PORT:-43173}:5173"
     depends_on:
       - backend
 
   # Self-hosted media server for 1:N WebRTC audio broadcast (ADR-2).
   livekit:
     image: livekit/livekit-server:latest
-    command: --dev --bind 0.0.0.0
+    command: >-
+      --dev --bind 0.0.0.0
+      --rtc.tcp_port ${PARRO_RTC_TCP_PORT:-43781}
+      --udp-port ${PARRO_RTC_UDP_PORT:-43782}
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:-devkey}: ${LIVEKIT_API_SECRET:-secret}"
     env_file: .env
     ports:
-      - "7880:7880"       # WS/HTTP
-      - "7881:7881"       # TCP RTC
-      - "7882:7882/udp"   # UDP RTC
+      - "${PARRO_LIVEKIT_PORT:-43780}:7880"       # WS/HTTP
+      - "${PARRO_RTC_TCP_PORT:-43781}:${PARRO_RTC_TCP_PORT:-43781}"       # TCP RTC
+      - "${PARRO_RTC_UDP_PORT:-43782}:${PARRO_RTC_UDP_PORT:-43782}/udp"   # UDP RTC
 
 volumes:
   parro-sqlite:
