@@ -1,9 +1,12 @@
 """Live OpenAI audio round-trip test (Phase-1 audio spike).
 
-SKIPPED unless OPENAI_API_KEY is set. Proves the STT + TTS adapters work against
-the real API by synthesizing Korean speech and transcribing it back.
+SKIPPED unless PARRO_RUN_LIVE_PROVIDER_TESTS is exactly '1' and OPENAI_API_KEY
+is nonblank. When separately authorized, this uses paid STT + TTS calls to
+synthesize Korean speech and transcribe it back. An inherited key is not opt-in.
 
-Run live:  cd backend && set -a && . ../.env && set +a && uv run --extra dev pytest tests/test_openai_audio_live.py -q
+Only after explicit cost authorization, with the key supplied securely:
+    PARRO_RUN_LIVE_PROVIDER_TESTS=1 uv run --extra dev pytest tests/test_openai_audio_live.py -q
+The flag is a technical guard, not permission for paid or public execution.
 """
 
 from __future__ import annotations
@@ -13,7 +16,8 @@ import os
 import pytest
 
 pytestmark = pytest.mark.skipif(
-    not os.getenv("OPENAI_API_KEY"), reason="requires OPENAI_API_KEY (live provider)"
+    os.getenv("PARRO_RUN_LIVE_PROVIDER_TESTS") != "1" or not os.getenv("OPENAI_API_KEY", "").strip(),
+    reason="requires explicit PARRO_RUN_LIVE_PROVIDER_TESTS=1 and nonblank OPENAI_API_KEY (paid provider)",
 )
 
 

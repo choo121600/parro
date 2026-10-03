@@ -1,8 +1,10 @@
 """Live OpenAI integration test (Phase-1 spike).
 
-SKIPPED unless OPENAI_API_KEY is set, so the default suite stays key-independent
-and free. Run it live with:
-    cd backend && set -a && . ../.env && set +a && uv run --extra dev pytest tests/test_openai_live.py -q
+SKIPPED unless PARRO_RUN_LIVE_PROVIDER_TESTS is exactly '1' and OPENAI_API_KEY
+is nonblank. An inherited key alone does not authorize paid translation calls.
+Only after explicit cost authorization, with the key supplied securely:
+    PARRO_RUN_LIVE_PROVIDER_TESTS=1 uv run --extra dev pytest tests/test_openai_live.py -q
+The flag is a technical guard, not permission for paid or public execution.
 """
 
 from __future__ import annotations
@@ -14,7 +16,8 @@ import pytest
 from app.translation.base import Direction
 
 pytestmark = pytest.mark.skipif(
-    not os.getenv("OPENAI_API_KEY"), reason="requires OPENAI_API_KEY (live provider)"
+    os.getenv("PARRO_RUN_LIVE_PROVIDER_TESTS") != "1" or not os.getenv("OPENAI_API_KEY", "").strip(),
+    reason="requires explicit PARRO_RUN_LIVE_PROVIDER_TESTS=1 and nonblank OPENAI_API_KEY (paid provider)",
 )
 
 
