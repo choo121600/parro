@@ -42,3 +42,17 @@ def test_translation_contract_shape() -> None:
     assert {d.value for d in Direction} == {"en->ko", "ko->en"}
     # The interface is abstract and cannot be instantiated directly.
     assert getattr(TranslationProvider, "__abstractmethods__")
+
+
+def test_environment_configuration_uses_values_not_slot_descriptors(monkeypatch) -> None:
+    from app.config import Settings
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("PARRO_SOURCE_LANGUAGE", "ko")
+    monkeypatch.setenv("PARRO_TARGET_LANGUAGE", "en")
+    config = Settings.from_env()
+    assert isinstance(config.database_url, str)
+    assert config.source_language == "ko"
+    assert config.target_language == "en"
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:////tmp/custom-parro.sqlite3")
+    assert Settings.from_env().database_url.endswith("/tmp/custom-parro.sqlite3")

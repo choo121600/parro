@@ -13,8 +13,67 @@ operator-gated part; the logic here is fully testable now.
 
 from __future__ import annotations
 
+import asyncio
 import enum
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+
+
+async def await_finalization(
+    task: asyncio.Task[None], *, original: BaseException | None = None,
+) -> None:
+    """Join owned cleanup despite repeated caller cancellation; never abandon it."""
+    failure = original
+    cleanup_error = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as error:
+            if failure is None:
+                failure = error
+        except BaseException:
+            break
+    try:
+        task.result()
+    except BaseException as error:
+        if failure is None:
+            raise
+        cleanup_error = error
+        failure.add_note(f"Secondary finalization failure: {type(error).__name__}")
+    if failure is not None:
+        if cleanup_error is not None and cleanup_error is not failure:
+            if failure.__cause__ is not None and failure.__cause__ is not cleanup_error:
+                cleanup_error = BaseExceptionGroup(
+                    "Original cause and secondary cleanup failures",
+                    [failure.__cause__, cleanup_error],
+                )
+            raise failure from cleanup_error
+        raise failure
+
+
+async def finalize_resources(
+    actions: Iterable[tuple[str, Callable[[], Awaitable[None]]]],
+    *, original: BaseException | None = None, timeout: float = 30,
+) -> None:
+    """Attempt every named close, then report failures without replacing original.
+
+    Each close has a cooperative timeout; timed-out cancellation is joined.
+    Closers must honor cancellation. Caller cancellation cannot interrupt ownership.
+    """
+    async def finish():
+        errors = []
+        for name, close in actions:
+            try:
+                await asyncio.wait_for(close(), timeout=timeout)
+            except BaseException as error:
+                error.add_note(f"Finalizing resource: {name}")
+                errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise BaseExceptionGroup("Resource finalization failures", errors)
+
+    await await_finalization(asyncio.create_task(finish()), original=original)
 
 
 @dataclass(slots=True)

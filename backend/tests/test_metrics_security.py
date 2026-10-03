@@ -34,9 +34,8 @@ def test_terminology_accuracy_is_fractional_and_best_effort():
 
 def test_security_defaults_compliant_and_detect_violations():
     assert Settings().security_selfcheck() == []           # defaults compliant
-    bad = Settings(audience_mic_default_off=False, store_audio=True, recording_opt_in=False)
+    bad = Settings(audience_mic_default_off=False, store_audio=True)
     violations = bad.security_selfcheck()
-    assert len(violations) == 3
+    assert len(violations) == 2
     assert any("microphones must be OFF" in v for v in violations)
     assert any("audio must not be stored" in v for v in violations)
-    assert any("recording must be opt-in" in v for v in violations)

@@ -23,21 +23,22 @@ class Settings:
     target_language: str = "ko"
     # Perceived-latency *target* (fact-latency-priority: goal, not a hard cap).
     latency_target_seconds: float = 3.0
-    # Security defaults (security constraint). Audience mics OFF by default; audio
-    # not persisted; recording is opt-in only.
+    # Audience microphones and persisted audio are outside the product scope.
     audience_mic_default_off: bool = True
     store_audio: bool = False
-    recording_opt_in: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
+        defaults = cls()
         return cls(
             openai_api_key=os.getenv("OPENAI_API_KEY"),
             gemini_api_key=os.getenv("GEMINI_API_KEY"),
             livekit_url=os.getenv("LIVEKIT_URL"),
             livekit_api_key=os.getenv("LIVEKIT_API_KEY"),
             livekit_api_secret=os.getenv("LIVEKIT_API_SECRET"),
-            database_url=os.getenv("DATABASE_URL", cls.database_url),
+            database_url=os.getenv("DATABASE_URL", defaults.database_url),
+            source_language=os.getenv("PARRO_SOURCE_LANGUAGE", defaults.source_language),
+            target_language=os.getenv("PARRO_TARGET_LANGUAGE", defaults.target_language),
         )
 
     def provider_credentials_available(self) -> bool:
@@ -53,8 +54,6 @@ class Settings:
             violations.append("audience microphones must be OFF by default")
         if self.store_audio:
             violations.append("audio must not be stored by default")
-        if not self.recording_opt_in:
-            violations.append("recording must be opt-in")
         return violations
 
 

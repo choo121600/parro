@@ -9,8 +9,24 @@ from __future__ import annotations
 
 import secrets
 import uuid
+from collections.abc import Sequence
 
 import aiosqlite
+
+
+class InvalidRoomNamesError(ValueError):
+    """The event must have a non-empty, unique set of room names."""
+
+
+def _event_dict(row: aiosqlite.Row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "source_language": row["source_language"],
+        "target_language": row["target_language"],
+        "status": row["status"],
+        "join_token": row["join_token"],
+    }
 
 
 async def create_event(conn: aiosqlite.Connection, name: str, source_language: str, target_language: str) -> dict:
@@ -22,6 +38,107 @@ async def create_event(conn: aiosqlite.Connection, name: str, source_language: s
     )
     await conn.commit()
     return {"id": event_id, "name": name, "join_token": join_token, "status": "created"}
+
+
+async def create_event_with_rooms(
+    conn: aiosqlite.Connection,
+    name: str,
+    source_language: str,
+    target_language: str,
+    room_names: Sequence[str],
+) -> dict:
+    """Create exactly the supplied rooms with the event, in one transaction."""
+    if isinstance(room_names, (str, bytes)) or not room_names:
+        raise InvalidRoomNamesError("Provide at least one room name.")
+    normalized_names = []
+    seen_names = set()
+    for room_name in room_names:
+        if not isinstance(room_name, str) or not room_name.strip():
+            raise InvalidRoomNamesError("Room names must be non-empty strings.")
+        normalized_name = room_name.strip()
+        folded_name = normalized_name.casefold()
+        if folded_name in seen_names:
+            raise InvalidRoomNamesError("Room names must be unique.")
+        seen_names.add(folded_name)
+        normalized_names.append(normalized_name)
+
+    event_id = uuid.uuid4().hex
+    join_token = secrets.token_urlsafe(9)
+    rooms = [
+        {"id": uuid.uuid4().hex, "event_id": event_id, "title": title, "is_live": False}
+        for title in normalized_names
+    ]
+
+    await conn.execute("BEGIN IMMEDIATE")
+    try:
+        await conn.execute(
+            "INSERT INTO events (id, name, source_language, target_language, status, join_token) "
+            "VALUES (?,?,?,?,?,?)",
+            (event_id, name, source_language, target_language, "created", join_token),
+        )
+        await conn.executemany(
+            "INSERT INTO sessions (id, event_id, title, is_live) VALUES (?,?,?,0)",
+            [(room["id"], event_id, room["title"]) for room in rooms],
+        )
+        await conn.commit()
+    except BaseException:
+        await conn.rollback()
+        raise
+
+    return {
+        "id": event_id,
+        "name": name,
+        "source_language": source_language,
+        "target_language": target_language,
+        "join_token": join_token,
+        "status": "created",
+        "rooms": rooms,
+    }
+
+
+async def list_events(conn: aiosqlite.Connection) -> list[dict]:
+    cur = await conn.execute(
+        "SELECT id, name, source_language, target_language, status, join_token "
+        "FROM events ORDER BY rowid"
+    )
+    return [_event_dict(row) for row in await cur.fetchall()]
+
+
+async def get_event(conn: aiosqlite.Connection, event_id: str) -> dict | None:
+    cur = await conn.execute(
+        "SELECT id, name, source_language, target_language, status, join_token "
+        "FROM events WHERE id=?",
+        (event_id,),
+    )
+    row = await cur.fetchone()
+    return _event_dict(row) if row is not None else None
+
+
+async def get_event_by_join_token(conn: aiosqlite.Connection, join_token: str) -> dict | None:
+    """Resolve a public join token without including the token in the result."""
+    cur = await conn.execute(
+        "SELECT id, name, source_language, target_language, status "
+        "FROM events WHERE join_token=?",
+        (join_token,),
+    )
+    row = await cur.fetchone()
+    return dict(row) if row is not None else None
+
+
+async def get_room(conn: aiosqlite.Connection, room_id: str) -> dict | None:
+    cur = await conn.execute(
+        "SELECT id, event_id, title, is_live FROM sessions WHERE id=?",
+        (room_id,),
+    )
+    row = await cur.fetchone()
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "event_id": row["event_id"],
+        "title": row["title"],
+        "is_live": bool(row["is_live"]),
+    }
 
 
 async def create_session(conn: aiosqlite.Connection, event_id: str, title: str) -> dict:
