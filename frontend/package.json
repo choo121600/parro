@@ -3,21 +3,32 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": { "node": ">=22.22.0" },
   "description": "Parro role clients: organizer (admin), speaker, audience (Vite + React + TS, responsive SPA)",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test:e2e": "playwright test",
+    "test:audio": "playwright test --config=playwright.audio.config.ts",
+    "test:rtc": "playwright test --config=playwright.rtc.config.ts",
+    "test:types": "tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --types node --skipLibCheck playwright*.config.ts e2e/*.spec.ts",
+    "test:unit": "vitest run shared",
     "preview": "vite preview --host"
   },
   "dependencies": {
+    "livekit-client": "^2.22.3",
+    "qrcode": "^1.5.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.63.0",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
     "@vitejs/plugin-react": "^4.3.1",
     "typescript": "^5.5.3",
-    "vite": "^5.3.4"
+    "vite": "^5.3.4",
+    "vitest": "^3.2.7"
   }
 }
