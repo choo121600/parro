@@ -1,5 +1,9 @@
 # Secrets
 .env
+.env.*
+!.env.example
+!.env.production.example
+deploy/certs/
 
 # Python
 __pycache__/
@@ -16,9 +20,12 @@ parro.db
 node_modules/
 dist/
 .vite/
+test-results/
+playwright-report/
 
 # OS / editor
 .DS_Store
 *.log
 
-# Parro runtime artifacts (QA evidence is kept intentionally under artifacts/)
+# Private local QA evidence may contain invitation tokens and credentials
+artifacts/
