@@ -14,6 +14,7 @@ their own licenses and terms of service. When reusing code or examples from
 other open-source projects, verify and preserve their license and NOTICE
 requirements at the time of reuse.
 
-IMPORTANT (privacy): depending on the configured AI provider, event audio may be
-transmitted to an external API for translation. Operators must disclose this to
-participants. Audio is not persisted by default; recording is opt-in.
+IMPORTANT (privacy): question text and, when real audio is enabled, event speech
+may be transmitted to an external AI API for translation. Operators must disclose
+this to participants. Event metadata, nicknames and questions persist in SQLite.
+Application audio recording, audio downloads and voice Q&A are not provided.
