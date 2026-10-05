@@ -195,7 +195,7 @@ class AudioRuntime:
                 })
 
         try:
-            return DraftCaptioner(open_stream(), translate, publish)
+            return DraftCaptioner(open_stream(lambda: glossary_vocabulary(source.glossary)), translate, publish)
         except Exception as error:  # Drafts are optional; confirmed captions continue.
             log.warning("Draft captions unavailable (%s)", type(error).__name__)
             return None

@@ -7,7 +7,7 @@ import pytest
 
 from app.rooms.drafts import DraftCaptioner, DraftUpdate
 from app.rooms.runtime import AudioRuntime
-from app.translation.draft_stream import WindowedDraftStream
+from app.translation.draft_stream import CumulativeDraftStream
 from tests.test_audio_runtime import Provider, Publisher, Rooms
 
 VOICED = b"\xe8\x03"
@@ -46,7 +46,8 @@ class DraftProvider(Provider):
         self.stream = FakeDraftStream()
         self.draft_translations = []
 
-    def open_draft_stream(self):
+    def open_draft_stream(self, vocabulary=None):
+        self.vocabulary = vocabulary
         return self.stream
 
     async def translate_draft(self, text, language):
@@ -232,83 +233,117 @@ def tone(seconds, amplitude=1000):
 
 
 @pytest.mark.asyncio
-async def test_windowed_stream_publishes_cumulative_text_per_utterance():
+async def test_cumulative_stream_retranscribes_the_whole_utterance_and_replaces_the_draft():
     requests = []
 
-    async def transcribe(pcm, prompt):
-        requests.append((len(pcm) // 2, prompt))
-        return f"w{len(requests)}"
+    async def transcribe(pcm):
+        requests.append(len(pcm) // 2)
+        return f"t{len(requests)}"
 
-    stream = WindowedDraftStream(transcribe)
+    stream = CumulativeDraftStream(transcribe)
     updates = stream.updates()
     try:
-        await stream.push(tone(1.5))
-        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "w1")
         await stream.push(tone(0.5))
-        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "w1 w2")
-        assert requests == [(24000, ""), (24000, "w1")]
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t1")
+        await stream.push(tone(0.25))
+        await stream.push(tone(0.25))
+        # The draft is replaced by a transcript of the utterance from its first word.
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t2")
+        assert requests == [12000, 24000]
         await stream.commit()
-        await stream.push(tone(0.5) + tone(0.5, amplitude=0) + tone(1))
-        # Both windows were queued before the worker woke: one merged request, fresh context.
-        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(1, "w3")
-        assert requests[-1][1] == ""
+        await stream.push(tone(0.5))
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(1, "t3")
+        assert requests[-1] == 12000  # The next utterance starts from its own audio only.
     finally:
         await stream.close()
 
 
 @pytest.mark.asyncio
-async def test_windowed_stream_merges_backlog_and_skips_silence_and_committed_audio():
+async def test_cumulative_stream_runs_one_request_and_covers_new_audio_with_the_next():
     started = asyncio.Event()
     release = asyncio.Event()
     requests = []
 
-    async def transcribe(pcm, prompt):
+    async def transcribe(pcm):
         requests.append(len(pcm) // 2)
         started.set()
         await release.wait()
-        return "text"
+        return f"t{len(requests)}"
 
-    stream = WindowedDraftStream(transcribe)
+    stream = CumulativeDraftStream(transcribe)
     updates = stream.updates()
     first = asyncio.ensure_future(anext(updates))
     try:
-        await stream.push(tone(1))
+        await stream.push(tone(0.5))
         await asyncio.wait_for(started.wait(), 1)
-        await stream.push(tone(2))  # Two windows queue while the first request runs.
+        await stream.push(tone(2))  # Arrives while the first request runs.
         release.set()
-        assert (await asyncio.wait_for(first, 1)).text == "text"
-        assert (await asyncio.wait_for(anext(updates), 1)).text == "text text"
-        assert requests == [24000, 48000]  # The backlog became one merged request.
-
-        await stream.push(tone(1, amplitude=0))  # Silence is never sent.
-        await stream.push(tone(1))
-        await stream.commit()  # Committed before transcription: discarded.
-        await stream.push(tone(1))
-        update = await asyncio.wait_for(anext(updates), 1)
-        assert update == DraftUpdate(1, "text") and requests == [24000, 48000, 24000]
+        assert await asyncio.wait_for(first, 1) == DraftUpdate(0, "t1")
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t2")
+        assert requests == [12000, 60000]  # No backlog: one request covered all new audio.
     finally:
         await stream.close()
 
 
 @pytest.mark.asyncio
-async def test_windowed_stream_survives_a_failed_window():
-    calls = 0
+async def test_cumulative_stream_skips_silence_failures_and_committed_utterances():
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
 
-    async def transcribe(pcm, prompt):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise TimeoutError("slow window")
-        return "ok"
+    async def transcribe(pcm):
+        calls.append(len(pcm) // 2)
+        if len(calls) == 1:
+            raise TimeoutError("slow request")
+        if len(calls) == 2:
+            started.set()
+            await release.wait()
+        return f"t{len(calls)}"
 
-    stream = WindowedDraftStream(transcribe)
+    stream = CumulativeDraftStream(transcribe)
+    updates = stream.updates()
+    pending = asyncio.ensure_future(anext(updates))
+    try:
+        await stream.push(tone(0.5))  # Fails: no draft, the stream keeps going.
+        await settle()
+        await stream.push(tone(0.5, amplitude=0))  # Nothing new was said: not sent.
+        await settle()
+        assert calls == [12000]
+        await stream.push(tone(0.5))
+        await asyncio.wait_for(started.wait(), 1)
+        await stream.commit()  # The utterance ends while its draft request runs.
+        release.set()
+        await settle()
+        assert not pending.done()  # A late transcript of a committed utterance is dropped.
+        await stream.push(tone(0.5))
+        assert await asyncio.wait_for(pending, 1) == DraftUpdate(1, "t3")
+    finally:
+        await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_draft_recognition_prompt_follows_the_event_glossary(monkeypatch):
+    from app.translation.providers.openai_timed import OpenAITimedInterpreter
+
+    interpreter = OpenAITimedInterpreter("test-key")
+    prompts = []
+
+    async def transcribe_draft(pcm, prompt, model="gpt-4o-mini-transcribe"):
+        prompts.append((prompt, model))
+        return "draft"
+
+    monkeypatch.setattr(interpreter, "_transcribe_draft", transcribe_draft)
+    terms = ["Airflow"]
+    stream = interpreter.open_draft_stream(lambda: terms)
     updates = stream.updates()
     try:
-        await stream.push(tone(1))
-        pending = asyncio.ensure_future(anext(updates))
-        await settle()
-        await stream.push(tone(1))
-        assert await asyncio.wait_for(pending, 1) == DraftUpdate(0, "ok")
+        await stream.push(tone(0.5))
+        await asyncio.wait_for(anext(updates), 1)
+        terms.append("DAG")
+        await stream.push(tone(0.5))
+        await asyncio.wait_for(anext(updates), 1)
+        assert prompts == [("Glossary: Airflow.", "gpt-4o-mini-transcribe"),
+                           ("Glossary: Airflow, DAG.", "gpt-4o-mini-transcribe")]
     finally:
         await stream.close()
 
@@ -333,5 +368,6 @@ async def test_draft_translation_uses_the_event_glossary_from_the_start(monkeypa
             await asyncio.sleep(0.01)
         assert provider.draft_translations
         assert all(instruction.endswith('"Airflow".') for _, instruction in provider.draft_translations)
+        assert list(provider.vocabulary()) == ["Airflow"]  # Recognition hints for the draft stream.
     finally:
         await runtime.close()

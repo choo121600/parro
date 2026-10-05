@@ -30,7 +30,7 @@ import json
 import logging
 import math
 import wave
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,7 +39,7 @@ from openai import AsyncOpenAI
 
 from app.reliability import await_finalization, finalize_resources
 from app.translation.providers.openai_text import OpenAITextTranslator
-from app.translation.draft_stream import WindowedDraftStream
+from app.translation.draft_stream import CumulativeDraftStream
 from app.translation.timed import (
     MAX_INPUT_SECONDS,
     MAX_TTS_SECONDS,
@@ -624,13 +624,18 @@ class OpenAITimedInterpreter:
             raise TimedAudioError("translation_empty")
         return translated.strip()
 
-    def open_draft_stream(self) -> WindowedDraftStream:
-        return WindowedDraftStream(self._transcribe_draft_window)
+    def open_draft_stream(self, vocabulary: Callable[[], Sequence[str]] | None = None) -> CumulativeDraftStream:
+        words = vocabulary or (lambda: ())
 
-    async def _transcribe_draft_window(self, pcm: bytes, prompt: str) -> str:
+        async def transcribe(pcm: bytes) -> str:
+            return await self._transcribe_draft(pcm, _vocabulary_prompt(tuple(words())))
+
+        return CumulativeDraftStream(transcribe)
+
+    async def _transcribe_draft(self, pcm: bytes, prompt: str, model: str = _DRAFT_STT_MODEL) -> str:
         response = await asyncio.wait_for(
             self._client.audio.transcriptions.create(
-                model=_DRAFT_STT_MODEL,
+                model=model,
                 file=("audio.wav", _pcm_to_wav(pcm, SAMPLE_RATE), "audio/wav"),
                 response_format="text",
                 **({"prompt": prompt} if prompt else {}),
