@@ -20,8 +20,8 @@ def main() -> int:
         if password != getpass.getpass("Confirm password: "):
             print("Passwords do not match.", file=sys.stderr)
             return 1
-    if len(password) < 12:
-        print("Use a password of at least 12 characters.", file=sys.stderr)
+    if len(password) < 10:
+        print("Use a password of at least 10 characters.", file=sys.stderr)
         return 1
     # Single quotes prevent Compose from interpreting the Argon2 dollar signs.
     print(f"PARRO_ADMIN_PASSWORD_HASH='{PasswordHasher().hash(password)}'")
