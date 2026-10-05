@@ -9,8 +9,10 @@ import wave
 from io import BytesIO
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
+from app.translation import timed
 from app.translation.providers import openai_timed
 from app.translation.timed import (
     MAX_INPUT_SECONDS,
@@ -206,6 +208,566 @@ async def test_transcribe_enforces_eight_second_input_boundary(monkeypatch):
     with pytest.raises(TimedAudioError) as error:
         await interpreter.transcribe(exact_limit + b"\x00\x00")
     assert error.value.code == "input_too_long"
+    assert len(client.audio.transcriptions.calls) == 1
+
+
+def _voiced(layout: list[tuple[float, float, bool]]) -> bytes:
+    """S16LE PCM: a loud tone where ``voiced`` is true, digital silence elsewhere."""
+    parts = []
+    for start, end, voiced in layout:
+        count = round(end * SAMPLE_RATE) - round(start * SAMPLE_RATE)
+        if voiced:
+            phase = np.arange(count) * (2 * np.pi * 220 / SAMPLE_RATE)
+            parts.append((np.sin(phase) * 8000).astype("<i2").tobytes())
+        else:
+            parts.append(b"\x00\x00" * count)
+    return b"".join(parts)
+
+
+def _words(*items: tuple[str, float, float]) -> list[dict]:
+    return [{"word": text, "start": start, "end": end} for text, start, end in items]
+
+
+class _ScriptedTranscriptions:
+    """Answers each request by the sample count of the WAV it receives."""
+
+    def __init__(self, script: dict[int, object]) -> None:
+        self.script = script
+        self.calls: list[bytes] = []
+        self.granularities: list[list[str]] = []
+
+    async def create(self, **kwargs):
+        _, wav_payload, _ = kwargs["file"]
+        with wave.open(BytesIO(wav_payload), "rb") as source:
+            pcm = source.readframes(source.getnframes())
+        self.calls.append(pcm)
+        self.granularities.append(kwargs["timestamp_granularities"])
+        answer = self.script[len(pcm) // 2]
+        if callable(answer):
+            return await answer()
+        if isinstance(answer, BaseException):
+            raise answer
+        if isinstance(answer, SimpleNamespace):
+            return answer
+        if "segment" in kwargs["timestamp_granularities"]:
+            return _response(answer, _segment(0.0, len(pcm) / 2 / SAMPLE_RATE))
+        return SimpleNamespace(words=answer)
+
+
+def _segment(start: float, end: float, *, no_speech: float = 0.02, logprob: float = -0.2) -> dict:
+    return {"start": start, "end": end, "no_speech_prob": no_speech, "avg_logprob": logprob}
+
+
+def _response(words: list[dict], *segments: dict) -> SimpleNamespace:
+    return SimpleNamespace(words=words, segments=list(segments))
+
+
+def _scripted_interpreter(monkeypatch, script: dict[int, object], labels: str):
+    interpreter, client = _interpreter(monkeypatch, [], labels)
+    client.audio.transcriptions = _ScriptedTranscriptions(script)
+    return interpreter, client
+
+
+_CODE_SWITCHED = [
+    (0.0, 1.0, True),     # en "Welcome everyone."
+    (1.0, 1.05, False),   # 50 ms switch pause, far below a 150 ms phrase pause
+    (1.05, 2.5, True),    # ko "오늘 시작합니다."
+    (2.5, 2.58, False),
+    (2.58, 3.2, True),    # en "Thank you."
+    (3.2, 3.5, False),
+]
+
+
+@pytest.mark.asyncio
+async def test_code_switched_chunk_recovers_dropped_phrases_as_ordered_spans(monkeypatch):
+    degraded = _bind_degraded_counter()
+    pcm = _voiced(_CODE_SWITCHED)
+    script = {
+        # whisper keeps only the Korean phrase and stretches its first word over
+        # the dropped English audio, as observed live.
+        round(3.5 * SAMPLE_RATE): _words((" 오늘", 0.0, 1.6), (" 시작합니다.", 1.6, 2.5)),
+        round(1.05 * SAMPLE_RATE): _words((" Welcome", 0.0, 0.5), (" everyone.", 0.5, 1.0)),
+        round(1.0 * SAMPLE_RATE): _words((" Thank", 0.1, 0.4), (" you.", 0.4, 0.7)),
+    }
+    interpreter, client = _scripted_interpreter(
+        monkeypatch, script, _labels("en", "en", "ko", "ko", "en", "en"),
+    )
+
+    spans = await interpreter.transcribe(pcm)
+
+    calls = client.audio.transcriptions.calls
+    assert calls == [
+        pcm,
+        pcm[: round(1.05 * SAMPLE_RATE) * 2],
+        pcm[round(2.5 * SAMPLE_RATE) * 2:],
+    ]
+    # The primary request is unchanged; only recovery asks for segment scores.
+    assert client.audio.transcriptions.granularities == [
+        ["word"], ["word", "segment"], ["word", "segment"],
+    ]
+    user_words = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
+    assert [word["word"] for word in user_words] == [
+        " Welcome", " everyone.", " 오늘", " 시작합니다.", " Thank", " you.",
+    ]
+    assert [(span.language, span.text) for span in spans] == [
+        ("en", "Welcome everyone."),
+        ("ko", "오늘 시작합니다."),
+        ("en", "Thank you."),
+    ]
+    # Recovered word times are offset into the chunk, so each span holds its own audio.
+    assert [(span.start_sample, span.end_sample) for span in spans] == [
+        (0, round(1.0 * SAMPLE_RATE)),
+        (round(1.0 * SAMPLE_RATE), round(2.5 * SAMPLE_RATE)),
+        (round(2.5 * SAMPLE_RATE), round(3.5 * SAMPLE_RATE)),
+    ]
+    voiced = [(start, end) for start, end, is_voiced in _CODE_SWITCHED if is_voiced]
+    for span, (start, end) in zip(spans, voiced, strict=True):
+        assert span.start_sample <= round(start * SAMPLE_RATE)
+        assert round(end * SAMPLE_RATE) <= span.end_sample
+    assert degraded == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "layout",
+    [
+        [(0.0, 2.0, True)],
+        [(0.0, 0.9, True), (0.9, 1.15, False), (1.15, 2.0, True)],
+    ],
+    ids=["no-pause", "phrase-pause"],
+)
+async def test_fully_covered_single_language_chunk_costs_exactly_one_request(monkeypatch, layout):
+    pcm = _voiced(layout)
+    script = {
+        round(2.0 * SAMPLE_RATE): _words(
+            (" Our", 0.0, 0.3), (" topic", 0.3, 0.9), (" is", 1.15, 1.4), (" open", 1.4, 2.0),
+        ),
+    }
+    interpreter, client = _scripted_interpreter(monkeypatch, script, _labels(*["en"] * 4))
+
+    spans = await interpreter.transcribe(pcm)
+
+    assert client.audio.transcriptions.calls == [pcm]
+    assert [(span.language, span.start_sample, span.end_sample) for span in spans] == [
+        ("en", 0, round(2.0 * SAMPLE_RATE)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recovery_is_capped_to_three_regions_with_the_most_uncovered_speech(monkeypatch):
+    pcm = _voiced([(0.0, 6.0, True)])
+    regions = [(0.0, 1.0), (2.9, 4.0), (4.1, 6.0)]
+    script: dict[int, object] = {
+        round(6.0 * SAMPLE_RATE): _words(
+            (" a", 1.0, 1.1), (" b", 2.0, 2.1), (" c", 2.8, 2.9), (" d", 4.0, 4.1),
+        ),
+    }
+    for start, end in regions:
+        script[round(end * SAMPLE_RATE) - round(start * SAMPLE_RATE)] = []
+    interpreter, client = _scripted_interpreter(monkeypatch, script, _labels(*["en"] * 4))
+
+    await interpreter.transcribe(pcm)
+
+    calls = client.audio.transcriptions.calls
+    assert len(calls) == 4
+    expected = {
+        pcm[round(start * SAMPLE_RATE) * 2: round(end * SAMPLE_RATE) * 2]
+        for start, end in regions
+    }
+    assert set(calls[1:]) == expected
+
+
+_KO_PRIMARY = _words((" 오늘", 1.05, 1.6), (" 시작합니다.", 1.6, 2.5))
+_KO_SPANS = [("ko", "오늘 시작합니다.", 0, round(3.5 * SAMPLE_RATE))]
+
+
+def _span_tuples(spans):
+    return [(span.language, span.text, span.start_sample, span.end_sample) for span in spans]
+
+
+def _bind_degraded_counter() -> list[int]:
+    counter = [0]
+    timed.recovery_degraded.set(counter)  # the calling test task's context only
+    return counter
+
+
+def _recovery_degraded(caplog, code: str) -> bool:
+    return any(
+        record.getMessage() == f"Code-switch recovery degraded to primary words: {code}"
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("head", "tail", "code"),
+    [
+        (_words((" Welcome", 0.0, 1.2)), _words((" Thank", 0.1, 0.7)), "invalid_timestamps"),
+        ([{"word": " Welcome", "start": 0.0}], [], "invalid_words"),
+        (SimpleNamespace(words=_words((" Welcome", 0.0, 0.5))), [], "invalid_words"),
+    ],
+    ids=["out-of-region", "malformed-word", "missing-segments"],
+)
+async def test_malformed_recovery_degrades_to_primary_words(monkeypatch, caplog, head, tail, code):
+    degraded = _bind_degraded_counter()
+    pcm = _voiced(_CODE_SWITCHED)
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        round(1.05 * SAMPLE_RATE): head,
+        round(1.0 * SAMPLE_RATE): tail,
+    }
+    interpreter, client = _scripted_interpreter(monkeypatch, script, _labels("ko", "ko"))
+
+    spans = await interpreter.transcribe(pcm)
+
+    assert _span_tuples(spans) == _KO_SPANS
+    assert _recovery_degraded(caplog, code)
+    assert "Welcome" not in caplog.text
+    assert degraded == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [(TimeoutError(), "transcription_timeout"), (RuntimeError("provider detail"), "transcription_failed")],
+    ids=["timeout", "failure"],
+)
+async def test_region_failure_degrades_to_primary_words_and_drains_siblings(
+    monkeypatch, caplog, failure, code,
+):
+    degraded = _bind_degraded_counter()
+    pcm = _voiced(_CODE_SWITCHED)
+    sibling_cancelled = asyncio.Event()
+
+    async def slow_sibling():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            sibling_cancelled.set()
+            raise
+
+    async def failing():
+        await asyncio.sleep(0)
+        raise failure
+
+    script = {
+        round(3.5 * SAMPLE_RATE): _words((" 오늘", 1.05, 1.6), (" 시작합니다.", 1.6, 2.5)),
+        round(1.05 * SAMPLE_RATE): slow_sibling,
+        round(1.0 * SAMPLE_RATE): failing,
+    }
+    interpreter, client = _scripted_interpreter(monkeypatch, script, _labels("ko", "ko"))
+
+    spans = await interpreter.transcribe(pcm)
+
+    assert _span_tuples(spans) == _KO_SPANS
+    assert sibling_cancelled.is_set()
+    assert len(client.audio.transcriptions.calls) == 3
+    assert _recovery_degraded(caplog, code)
+    assert "provider detail" not in caplog.text
+    user_words = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
+    assert [word["word"] for word in user_words] == [" 오늘", " 시작합니다."]
+    assert degraded == [1]
+
+
+@pytest.mark.asyncio
+async def test_recovery_request_timeout_is_bounded_by_the_chunk_deadline(monkeypatch):
+    pcm = _voiced(_CODE_SWITCHED)
+    monkeypatch.setattr(openai_timed, "_TRANSCRIBE_DEADLINE_SECONDS", 13.0)
+    timeouts: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def recording_wait_for(awaitable, timeout):
+        timeouts.append(timeout)
+        return await real_wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(openai_timed.asyncio, "wait_for", recording_wait_for)
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        round(1.05 * SAMPLE_RATE): [],
+        round(1.0 * SAMPLE_RATE): [],
+    }
+    interpreter, _ = _scripted_interpreter(monkeypatch, script, _labels("ko", "ko"))
+
+    await interpreter.transcribe(pcm)
+
+    primary, *recovery, labeling = timeouts
+    assert primary == 30
+    assert len(recovery) == 2
+    assert all(4.0 < timeout <= 13.0 - 8.0 for timeout in recovery)
+    assert labeling == 20
+
+
+@pytest.mark.asyncio
+async def test_recovery_is_skipped_when_the_chunk_deadline_is_near(monkeypatch, caplog):
+    degraded = _bind_degraded_counter()
+    pcm = _voiced(_CODE_SWITCHED)
+    monkeypatch.setattr(openai_timed, "_TRANSCRIBE_DEADLINE_SECONDS", 9.5)
+    interpreter, client = _scripted_interpreter(
+        monkeypatch, {round(3.5 * SAMPLE_RATE): _KO_PRIMARY}, _labels("ko", "ko"),
+    )
+
+    spans = await interpreter.transcribe(pcm)
+
+    assert _span_tuples(spans) == _KO_SPANS
+    assert client.audio.transcriptions.calls == [pcm]
+    assert "Code-switch recovery skipped: transcription deadline near" in caplog.text
+    assert degraded == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("no_speech", "logprob", "dropped"),
+    [
+        (0.9, -1.4, True),     # whisper's skip rule: no_speech > 0.6 and avg_logprob <= -1.0
+        (0.61, -1.0, True),    # both boundaries inclusive on the skip side
+        (0.6, -1.4, False),    # no_speech_prob must exceed 0.6
+        (0.9, -0.99, False),   # confident decoding is kept despite high no_speech_prob
+        (0.4, -3.0, False),    # low confidence alone never drops a short other-language clip
+    ],
+    ids=["skip", "skip-boundary", "no-speech-boundary", "confident", "low-confidence-only"],
+)
+async def test_recovered_words_follow_whispers_no_speech_rule(monkeypatch, no_speech, logprob, dropped):
+    pcm = _voiced(_CODE_SWITCHED)
+    applause = _response(
+        _words((" Hello", 0.1, 0.4), (" all", 0.4, 0.9)),
+        _segment(0.0, 1.05, no_speech=no_speech, logprob=logprob),
+    )
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        round(1.05 * SAMPLE_RATE): applause,
+        round(1.0 * SAMPLE_RATE): _words((" Thank", 0.1, 0.4), (" you.", 0.4, 0.7)),
+    }
+    head = [] if dropped else [" Hello", " all"]
+    interpreter, client = _scripted_interpreter(
+        monkeypatch, script, _labels(*["en"] * len(head), "ko", "ko", "en", "en"),
+    )
+
+    spans = await interpreter.transcribe(pcm)
+
+    user_words = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
+    assert [word["word"] for word in user_words] == [*head, " 오늘", " 시작합니다.", " Thank", " you."]
+    assert [span.language for span in spans] == (["ko", "en"] if dropped else ["en", "ko", "en"])
+
+
+@pytest.mark.asyncio
+async def test_only_words_inside_non_speech_segments_are_dropped(monkeypatch):
+    pcm = _voiced(_CODE_SWITCHED)
+    mixed = _response(
+        _words((" noise", 0.0, 0.3), (" Welcome", 0.5, 0.8), (" everyone.", 0.8, 1.0)),
+        _segment(0.0, 0.4, no_speech=0.7, logprob=-1.2),
+        _segment(0.4, 1.05),
+    )
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        round(1.05 * SAMPLE_RATE): mixed,
+        round(1.0 * SAMPLE_RATE): [],
+    }
+    interpreter, client = _scripted_interpreter(monkeypatch, script, _labels("en", "en", "ko", "ko"))
+
+    await interpreter.transcribe(pcm)
+
+    user_words = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
+    assert [word["word"] for word in user_words] == [" Welcome", " everyone.", " 오늘", " 시작합니다."]
+
+
+@pytest.mark.asyncio
+async def test_recovered_words_duplicating_adjacent_primary_words_are_dropped(monkeypatch):
+    pcm = _voiced(_CODE_SWITCHED)
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        # Timestamp drift: the head gap re-hears the first Korean word, the tail
+        # gap re-hears the last one; punctuation and case do not matter.
+        round(1.05 * SAMPLE_RATE): _words(
+            (" Welcome", 0.0, 0.5), (" everyone.", 0.5, 0.95), (" 오늘!", 0.95, 1.05),
+        ),
+        round(1.0 * SAMPLE_RATE): _words(
+            (" 시작합니다", 0.0, 0.08), (" THANK", 0.1, 0.4), (" you.", 0.4, 0.7),
+        ),
+    }
+    interpreter, client = _scripted_interpreter(
+        monkeypatch, script, _labels("en", "en", "ko", "ko", "en", "en"),
+    )
+
+    await interpreter.transcribe(pcm)
+
+    user_words = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
+    assert [word["word"] for word in user_words] == [
+        " Welcome", " everyone.", " 오늘", " 시작합니다.", " THANK", " you.",
+    ]
+
+
+class _RoutingProvider(_Provider):
+    pass
+
+
+async def _prepare_all(pcm, spans):
+    return [segment async for segment in prepare_segments(pcm, spans, _RoutingProvider())]
+
+
+@pytest.mark.asyncio
+async def test_recovery_only_word_labeled_unknown_is_dropped_and_spans_stay_routable(monkeypatch, caplog):
+    degraded = _bind_degraded_counter()
+    pcm = _voiced(_CODE_SWITCHED)
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        round(1.05 * SAMPLE_RATE): _words((" Welcome", 0.0, 0.9)),
+        round(1.0 * SAMPLE_RATE): _words((" Mm", 0.1, 0.6)),
+    }
+    interpreter, _ = _scripted_interpreter(
+        monkeypatch, script, _labels("en", "ko", "ko", "unknown"),
+    )
+
+    spans = await interpreter.transcribe(pcm)
+
+    assert [(span.language, span.text) for span in spans] == [
+        ("en", "Welcome"), ("ko", "오늘 시작합니다."),
+    ]
+    assert spans[-1].end_sample == len(pcm) // 2
+    assert len(await _prepare_all(pcm, spans)) == 2
+    assert "Code-switch recovery dropped words: unknown_language" in caplog.text
+    assert "Mm" not in caplog.text
+    assert degraded == [1]
+
+
+@pytest.mark.asyncio
+async def test_zero_length_recovered_edge_word_is_discarded_before_labeling(monkeypatch):
+    pcm = _voiced(_CODE_SWITCHED)
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        round(1.05 * SAMPLE_RATE): [],
+        round(1.0 * SAMPLE_RATE): _words((" uh", 0.0, 0.0), (" Thank", 0.1, 0.4), (" you.", 0.4, 0.7)),
+    }
+    interpreter, client = _scripted_interpreter(
+        monkeypatch, script, _labels("ko", "ko", "en", "en"),
+    )
+
+    spans = await interpreter.transcribe(pcm)
+
+    user_words = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
+    assert [word["word"] for word in user_words] == [" 오늘", " 시작합니다.", " Thank", " you."]
+    assert [(span.language, span.text) for span in spans] == [
+        ("ko", "오늘 시작합니다."), ("en", "Thank you."),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recovered_words_breaking_span_building_fall_back_to_primary_spans(monkeypatch, caplog):
+    degraded = _bind_degraded_counter()
+    pcm = _voiced(_CODE_SWITCHED)
+    # A short recovered word right at the gap edge, labeled differently from the
+    # primary word it touches, makes an empty language group once rounded.
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        round(1.05 * SAMPLE_RATE): [],
+        round(1.0 * SAMPLE_RATE): _words((" uh", 0.0, 0.00002), (" Thank", 0.1, 0.4)),
+    }
+    monkeypatch.setattr(openai_timed, "_MIN_RECOVERED_WORD_SECONDS", 0.0)
+    interpreter, client = _scripted_interpreter(
+        monkeypatch, script, _labels("ko", "ko", "en", "ko"),
+    )
+
+    spans = await interpreter.transcribe(pcm)
+
+    assert _span_tuples(spans) == _KO_SPANS
+    assert _recovery_degraded(caplog, "empty_language_group")
+    assert len(client.chat.completions.calls) == 1
+    assert len(await _prepare_all(pcm, spans)) == 1
+    assert degraded == [1]
+
+
+@pytest.mark.asyncio
+async def test_primary_word_labeled_unknown_still_fails_closed(monkeypatch):
+    pcm = _voiced(_CODE_SWITCHED)
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        round(1.05 * SAMPLE_RATE): [],
+        round(1.0 * SAMPLE_RATE): _words((" Thank", 0.1, 0.4)),
+    }
+    interpreter, _ = _scripted_interpreter(
+        monkeypatch, script, _labels("ko", "unknown", "en"),
+    )
+
+    spans = await interpreter.transcribe(pcm)
+
+    assert [span.language for span in spans] == ["ko", "unknown", "en"]
+    with pytest.raises(TimedAudioError) as error:
+        await _prepare_all(pcm, spans)
+    assert error.value.code == "unknown_language"
+
+
+@pytest.mark.asyncio
+async def test_primary_only_span_failure_is_not_masked(monkeypatch):
+    words = [{"word": " a", "start": 0.0, "end": 0.0}, {"word": " b", "start": 0.1, "end": 0.5}]
+    interpreter, client = _interpreter(monkeypatch, words, _labels("en", "ko"))
+
+    with pytest.raises(TimedAudioError) as error:
+        await interpreter.transcribe(b"\x00\x00" * SAMPLE_RATE)
+    assert error.value.code == "empty_language_group"
+    assert len(client.audio.transcriptions.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_stretched_last_word_is_bounded_and_its_dropped_tail_recovered(monkeypatch):
+    pcm = _voiced(_CODE_SWITCHED[:4] + [(2.58, 3.5, True)])
+    script = {
+        # whisper keeps the opening phrases and stretches the last word to chunk end.
+        round(3.5 * SAMPLE_RATE): _words(
+            (" Welcome", 0.0, 1.0), (" 오늘", 1.05, 1.6), (" 시작합니다.", 1.6, 3.5),
+        ),
+        round(1.0 * SAMPLE_RATE): _words((" Thank", 0.1, 0.4), (" you.", 0.4, 0.9)),
+    }
+    interpreter, client = _scripted_interpreter(
+        monkeypatch, script, _labels("en", "ko", "ko", "en", "en"),
+    )
+
+    spans = await interpreter.transcribe(pcm)
+
+    assert client.audio.transcriptions.calls[1] == pcm[round(2.5 * SAMPLE_RATE) * 2:]
+    assert [(span.language, span.start_sample, span.end_sample) for span in spans] == [
+        ("en", 0, round(1.0 * SAMPLE_RATE)),
+        ("ko", round(1.0 * SAMPLE_RATE), round(2.5 * SAMPLE_RATE)),
+        ("en", round(2.5 * SAMPLE_RATE), round(3.5 * SAMPLE_RATE)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("words", "pauses", "expected"),
+    [
+        # No pause inside the stretched word: keep the last/first second of it.
+        ([(0.0, 2.5), (2.5, 3.0)], [], [(1.5, 2.5), (2.5, 3.0)]),
+        ([(0.0, 0.5), (0.5, 3.0)], [], [(0.0, 0.5), (0.5, 1.5)]),
+        # A single word is both first and last: its start moves to the latest pause...
+        ([(0.0, 3.0)], [(0.8, 1.0), (2.0, 2.2)], [(2.2, 3.0)]),
+        # ...and when still too long, its end is bounded from the new start.
+        ([(0.0, 3.0)], [(0.4, 0.5)], [(0.5, 1.5)]),
+        # A single word without pauses keeps the first second after its start trim.
+        ([(0.0, 3.0)], [], [(2.0, 3.0)]),
+        # Words at most one second long are never changed.
+        ([(0.0, 1.0), (1.0, 2.0)], [(0.4, 0.5)], [(0.0, 1.0), (1.0, 2.0)]),
+    ],
+    ids=[
+        "first-no-pause", "last-no-pause", "single-word-pauses", "single-word-both-edges",
+        "single-word-no-pause", "short",
+    ],
+)
+def test_bound_stretched_edges_branches(words, pauses, expected):
+    bounded = openai_timed._bound_stretched_edges(
+        [openai_timed._Word("w", start, end) for start, end in words], pauses,
+    )
+    assert [(word.start, word.end) for word in bounded] == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_first_request_failure_sends_no_recovery_requests(monkeypatch):
+    pcm = _voiced(_CODE_SWITCHED)
+    interpreter, client = _scripted_interpreter(
+        monkeypatch, {round(3.5 * SAMPLE_RATE): RuntimeError("down")}, _labels("en"),
+    )
+
+    with pytest.raises(TimedAudioError) as error:
+        await interpreter.transcribe(pcm)
+
+    assert error.value.code == "transcription_failed"
     assert len(client.audio.transcriptions.calls) == 1
 
 

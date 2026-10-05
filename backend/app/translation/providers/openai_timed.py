@@ -3,6 +3,23 @@
 Whisper's native word timestamps are the only timing source used here. They
 still require validation against a real bilingual corpus and physical-device
 playback before being treated as production alignment evidence.
+
+whisper-1 detects one language per request and can drop the phrases of a
+code-switched utterance spoken in the other language. Energized audio that the
+returned words leave uncovered is therefore re-transcribed per gap (at most
+three extra requests, concurrently), so language detection applies per phrase.
+A chunk whose speech is fully covered costs exactly one transcription request.
+
+Recovery is optional and best effort. Recovered words inside segments whisper
+itself scores as non-speech, zero-length words, words repeating the primary
+words adjacent to their gap, and words labeled with an unknown language are
+discarded; if spans still cannot be built, the primary words alone are used. Any recovery failure (timeout, transport error,
+malformed or out-of-region output) degrades to the primary words with a logged
+error code; only a primary failure fails the chunk. Recovery only runs within
+the runtime's 30 s per-chunk cap minus a labeling reserve.
+
+Known limitation: a primary word in the middle of the chunk that whisper
+stretches over dropped speech is not bounded, so that speech is not recovered.
 """
 
 from __future__ import annotations
@@ -10,11 +27,13 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import math
 import wave
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 from openai import AsyncOpenAI
 
 from app.reliability import await_finalization, finalize_resources
@@ -23,11 +42,14 @@ from app.translation.timed import (
     MAX_INPUT_SECONDS,
     MAX_TTS_SECONDS,
     SAMPLE_RATE,
+    SUPPORTED_LANGUAGES,
     SAMPLE_WIDTH_BYTES,
+    TRANSCRIBE_TIMEOUT_SECONDS,
     TRANSLATION_TIMEOUT_SECONDS,
     Language,
     TimedAudioError,
     TimedSpan,
+    note_recovery_degraded,
 )
 
 _STT_MODEL = "whisper-1"
@@ -38,6 +60,37 @@ _LANGUAGE_LABEL_TIMEOUT_SECONDS = 20
 _TTS_TIMEOUT_SECONDS = 30
 _MAX_INPUT_SAMPLES = SAMPLE_RATE * MAX_INPUT_SECONDS
 _MAX_TTS_BYTES = SAMPLE_RATE * SAMPLE_WIDTH_BYTES * MAX_TTS_SECONDS
+
+# Code-switch recovery. whisper-1 detects one language per request and may drop
+# phrases spoken in the other language. Energized audio left uncovered by the
+# returned words is re-transcribed per gap so detection applies per phrase.
+_FRAME_SECONDS = 0.01
+_FRAME_SAMPLES = round(SAMPLE_RATE * _FRAME_SECONDS)
+_SPEECH_RMS_FLOOR = 250.0
+_SPEECH_PEAK_RATIO = 0.08
+_SILENCE_RMS_FLOOR = 100.0
+_SILENCE_PEAK_RATIO = 0.02
+_MIN_PAUSE_SECONDS = 0.03
+_MAX_WORD_SECONDS = 1.0
+_MIN_WORD_SECONDS = 0.1
+_COVERAGE_TOLERANCE_SECONDS = 0.1
+_MIN_RECOVERY_SPEECH_SECONDS = 0.3
+_MAX_RECOVERY_REQUESTS = 3
+# Whisper's own silence rule (openai-whisper transcribe(): no_speech_threshold=0.6,
+# logprob_threshold=-1.0): a segment is skipped as non-speech only when
+# no_speech_prob > 0.6 AND avg_logprob <= -1.0. Nothing stricter is applied, so
+# short other-language phrases are not filtered away again.
+_NO_SPEECH_PROB = 0.6
+_NO_SPEECH_LOGPROB = -1.0
+# Recovered words shorter than this (zero-length edge artefacts) are discarded.
+_MIN_RECOVERED_WORD_SECONDS = 0.02
+# The runtime's asyncio.wait_for(provider.transcribe(...)) budget.
+_TRANSCRIBE_DEADLINE_SECONDS = float(TRANSCRIBE_TIMEOUT_SECONDS)
+# Time kept free after recovery for word labeling (typically about 1 s live).
+_LABEL_RESERVE_SECONDS = 8.0
+_MIN_RECOVERY_TIMEOUT_SECONDS = 2.0
+
+log = logging.getLogger(__name__)
 
 _LABEL_RESPONSE_FORMAT = {
     "type": "json_schema",
@@ -80,9 +133,11 @@ def _field(value: Any, name: str) -> Any:
     return getattr(value, name, None)
 
 
-def _read_native_words(response: Any, duration: float) -> list[_Word]:
+def _read_native_words(
+    response: Any, duration: float, *, allow_empty: bool = False,
+) -> list[_Word]:
     raw_words = _field(response, "words")
-    if not isinstance(raw_words, (list, tuple)) or not raw_words:
+    if not isinstance(raw_words, (list, tuple)) or (not raw_words and not allow_empty):
         raise TimedAudioError("invalid_words")
 
     words: list[_Word] = []
@@ -121,6 +176,163 @@ def _read_native_words(response: Any, duration: float) -> list[_Word]:
         previous_end = end
         previous_interval = interval
     return words
+
+
+def _frame_rms(pcm: bytes) -> list[float]:
+    """RMS of consecutive 10 ms S16LE frames; a short final frame is included."""
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64)
+    padded = np.zeros(-(-samples.size // _FRAME_SAMPLES) * _FRAME_SAMPLES)
+    padded[:samples.size] = samples
+    frames = padded.reshape(-1, _FRAME_SAMPLES)
+    counts = np.full(frames.shape[0], _FRAME_SAMPLES, dtype=np.float64)
+    counts[-1] = samples.size - (frames.shape[0] - 1) * _FRAME_SAMPLES
+    return np.sqrt((frames * frames).sum(axis=1) / counts).tolist()
+
+
+def _pause_runs(levels: list[float], silence_rms: float) -> list[tuple[float, float]]:
+    """Internal silences of at least ``_MIN_PAUSE_SECONDS`` as (start, end) seconds."""
+    min_frames = round(_MIN_PAUSE_SECONDS / _FRAME_SECONDS)
+    runs: list[tuple[float, float]] = []
+    run_start: int | None = None
+    for index, level in enumerate([*levels, math.inf]):
+        if level < silence_rms:
+            if run_start is None:
+                run_start = index
+        elif run_start is not None:
+            if index - run_start >= min_frames:
+                runs.append((run_start * _FRAME_SECONDS, index * _FRAME_SECONDS))
+            run_start = None
+    return runs
+
+
+def _bound_stretched_edges(
+    words: list[_Word], pauses: list[tuple[float, float]],
+) -> list[_Word]:
+    """Pull a first/last word that whisper stretched over dropped speech back to its own audio.
+
+    When whisper omits a phrase, the aligned neighbour word absorbs the omitted
+    audio. A first word longer than ``_MAX_WORD_SECONDS`` starts after the latest
+    pause inside it (else ``_MAX_WORD_SECONDS`` before its end); a last word ends
+    at the earliest pause inside it (else ``_MAX_WORD_SECONDS`` after its start).
+    """
+    bounded = list(words)
+    first = bounded[0]
+    if first.end - first.start > _MAX_WORD_SECONDS:
+        inside = [end for start, end in pauses
+                  if start > first.start and end <= first.end - _MIN_WORD_SECONDS]
+        start = inside[-1] if inside else first.end - _MAX_WORD_SECONDS
+        bounded[0] = first = _Word(first.text, start, first.end)
+    last = bounded[-1]
+    if last.end - last.start > _MAX_WORD_SECONDS:
+        inside = [start for start, end in pauses
+                  if start >= last.start + _MIN_WORD_SECONDS and end < last.end]
+        end = inside[0] if inside else last.start + _MAX_WORD_SECONDS
+        bounded[-1] = _Word(last.text, last.start, end)
+    return bounded
+
+
+def _uncovered_speech_regions(
+    words: list[_Word], levels: list[float], speech_rms: float, duration: float,
+) -> list[tuple[float, float]]:
+    """Gaps between returned words that still hold enough energized speech.
+
+    At most ``_MAX_RECOVERY_REQUESTS`` regions with the most speech are kept,
+    in time order. Region bounds are word bounds, so recovered words can never
+    overlap the words already returned.
+    """
+    edges = [0.0]
+    for word in words:
+        edges.extend((word.start, word.end))
+    edges.append(duration)
+    candidates: list[tuple[float, float, float]] = []
+    for gap_start, gap_end in zip(edges[::2], edges[1::2], strict=True):
+        low = gap_start + _COVERAGE_TOLERANCE_SECONDS
+        high = gap_end - _COVERAGE_TOLERANCE_SECONDS
+        speech_frames = sum(
+            1 for index, level in enumerate(levels)
+            if level >= speech_rms and low <= (index + 0.5) * _FRAME_SECONDS <= high
+        )
+        speech_seconds = speech_frames * _FRAME_SECONDS
+        if speech_seconds >= _MIN_RECOVERY_SPEECH_SECONDS:
+            candidates.append((speech_seconds, gap_start, gap_end))
+    kept = sorted(candidates, key=lambda item: item[0], reverse=True)[:_MAX_RECOVERY_REQUESTS]
+    return sorted((start, end) for _, start, end in kept)
+
+
+def _finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    )
+
+
+def _non_speech_intervals(response: Any) -> list[tuple[float, float, bool]]:
+    """Segments as (start, end, is_non_speech); malformed segments are invalid_words."""
+    raw_segments = _field(response, "segments")
+    if not isinstance(raw_segments, (list, tuple)):
+        raise TimedAudioError("invalid_words")
+    segments: list[tuple[float, float, bool]] = []
+    for raw in raw_segments:
+        start = _field(raw, "start")
+        end = _field(raw, "end")
+        no_speech = _field(raw, "no_speech_prob")
+        logprob = _field(raw, "avg_logprob")
+        if not all(_finite_number(value) for value in (start, end, no_speech, logprob)):
+            raise TimedAudioError("invalid_words")
+        if end < start or not 0 <= no_speech <= 1:
+            raise TimedAudioError("invalid_words")
+        non_speech = no_speech > _NO_SPEECH_PROB and logprob <= _NO_SPEECH_LOGPROB
+        segments.append((float(start), float(end), non_speech))
+    return segments
+
+
+def _drop_non_speech(words: list[_Word], segments: list[tuple[float, float, bool]]) -> list[_Word]:
+    """Keep words whose nearest segment (by midpoint distance) is scored as speech."""
+    if words and not segments:
+        raise TimedAudioError("invalid_words")
+    kept: list[_Word] = []
+    for word in words:
+        middle = (word.start + word.end) / 2
+        _, non_speech = min(
+            (max(start - middle, middle - end, 0.0), non_speech)
+            for start, end, non_speech in segments
+        )
+        if not non_speech:
+            kept.append(word)
+    return kept
+
+
+def _normalized(text: str) -> str:
+    return "".join(character for character in text.casefold() if character.isalnum())
+
+
+def _drop_adjacent_duplicates(
+    recovered: list[_Word], before: list[_Word], after: list[_Word],
+) -> list[_Word]:
+    """Drop a recovered prefix/suffix repeating the primary words around the gap.
+
+    Whisper timestamps drift, so a gap request often re-transcribes the edge of
+    a neighbouring phrase that the primary request already returned.
+    """
+    texts = [_normalized(word.text) for word in recovered]
+    head = 0
+    for count in range(min(len(texts), len(before)), 0, -1):
+        if texts[:count] == [_normalized(word.text) for word in before[-count:]]:
+            head = count
+            break
+    tail = len(texts)
+    for count in range(min(len(texts) - head, len(after)), 0, -1):
+        if texts[len(texts) - count:] == [_normalized(word.text) for word in after[:count]]:
+            tail = len(texts) - count
+            break
+    return recovered[head:tail]
+
+
+def _check_word_order(words: list[_Word]) -> None:
+    previous_end = -1.0
+    for word in words:
+        if word.start < previous_end:
+            raise TimedAudioError("invalid_timestamps")
+        previous_end = word.end
 
 
 def _pcm_to_wav(pcm: bytes, sample_rate: int) -> bytes:
@@ -193,27 +405,36 @@ class OpenAITimedInterpreter:
         if pcm_samples > _MAX_INPUT_SAMPLES:
             raise TimedAudioError("input_too_long")
 
-        wav_bytes = _pcm_to_wav(pcm, sample_rate)
-        try:
-            response = await asyncio.wait_for(
-                self._client.audio.transcriptions.create(
-                    model=_STT_MODEL,
-                    file=("audio.wav", wav_bytes, "audio/wav"),
-                    response_format="verbose_json",
-                    timestamp_granularities=["word"],
-                ),
-                timeout=_TRANSCRIPTION_TIMEOUT_SECONDS,
-            )
-        except TimeoutError:
-            raise TimedAudioError("transcription_timeout") from None
-        except Exception:
-            raise TimedAudioError("transcription_failed") from None
-
         duration = pcm_samples / sample_rate
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _TRANSCRIBE_DEADLINE_SECONDS
+        response = await self._request_transcription(
+            pcm, granularities=["word"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS,
+        )
         words = _read_native_words(response, duration)
+        levels = _frame_rms(pcm)
+        peak = max(levels)
+        speech_rms = max(_SPEECH_RMS_FLOOR, peak * _SPEECH_PEAK_RATIO)
+        silence_rms = max(_SILENCE_RMS_FLOOR, peak * _SILENCE_PEAK_RATIO)
+        words = _bound_stretched_edges(words, _pause_runs(levels, silence_rms))
+        regions = _uncovered_speech_regions(words, levels, speech_rms, duration)
+        recovered: list[_Word] = []
+        if regions:
+            budget = deadline - loop.time() - _LABEL_RESERVE_SECONDS
+            if budget < _MIN_RECOVERY_TIMEOUT_SECONDS:
+                log.warning("Code-switch recovery skipped: transcription deadline near")
+                note_recovery_degraded()
+            else:
+                recovered = await self._recover_regions(
+                    pcm, words, regions, min(_TRANSCRIPTION_TIMEOUT_SECONDS, budget),
+                )
+        tagged = sorted(
+            [*((word, False) for word in words), *((word, True) for word in recovered)],
+            key=lambda item: (item[0].start, item[0].end),
+        )
         try:
             labels = await asyncio.wait_for(
-                self._label_words(words),
+                self._label_words([word for word, _ in tagged]),
                 timeout=_LANGUAGE_LABEL_TIMEOUT_SECONDS,
             )
         except TimeoutError:
@@ -222,7 +443,128 @@ class OpenAITimedInterpreter:
             raise
         except Exception:
             raise TimedAudioError("language_labeling_failed") from None
+        if recovered:
+            # Recovered words are optional: one the span pipeline cannot route
+            # (an unknown language) is dropped, and spans that still fail to
+            # build fall back to the primary words and their labels.
+            kept = [
+                (word, label) for (word, from_recovery), label in zip(tagged, labels, strict=True)
+                if not (from_recovery and label not in SUPPORTED_LANGUAGES)
+            ]
+            if len(kept) < len(tagged):
+                log.warning("Code-switch recovery dropped words: unknown_language")
+                note_recovery_degraded()
+            try:
+                return _spans_from_words(
+                    [word for word, _ in kept], [label for _, label in kept], pcm_samples,
+                )
+            except TimedAudioError as error:
+                log.warning("Code-switch recovery degraded to primary words: %s", error.code)
+                note_recovery_degraded()
+            primary = [
+                (word, label) for (word, from_recovery), label in zip(tagged, labels, strict=True)
+                if not from_recovery
+            ]
+            words = [word for word, _ in primary]
+            labels = [label for _, label in primary]
         return _spans_from_words(words, labels, pcm_samples)
+
+    async def _request_transcription(
+        self, pcm: bytes, *, granularities: list[str], timeout: float,
+    ) -> Any:
+        try:
+            return await asyncio.wait_for(
+                self._client.audio.transcriptions.create(
+                    model=_STT_MODEL,
+                    file=("audio.wav", _pcm_to_wav(pcm, SAMPLE_RATE), "audio/wav"),
+                    response_format="verbose_json",
+                    timestamp_granularities=granularities,
+                ),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            raise TimedAudioError("transcription_timeout") from None
+        except Exception:
+            raise TimedAudioError("transcription_failed") from None
+
+    async def _recover_region(
+        self, pcm: bytes, words: list[_Word], region: tuple[float, float], timeout: float,
+    ) -> list[_Word]:
+        """Transcribe one uncovered gap; returned words carry chunk-relative times."""
+        start, end = region
+        first, last = math.ceil(start * SAMPLE_RATE), math.floor(end * SAMPLE_RATE)
+        response = await self._request_transcription(
+            pcm[first * SAMPLE_WIDTH_BYTES:last * SAMPLE_WIDTH_BYTES],
+            granularities=["word", "segment"],
+            timeout=timeout,
+        )
+        local = _read_native_words(response, (last - first) / SAMPLE_RATE, allow_empty=True)
+        local = _drop_non_speech(local, _non_speech_intervals(response))
+        offset = first / SAMPLE_RATE
+        recovered = [
+            _Word(
+                word.text,
+                min(max(word.start + offset, start), end),
+                min(max(word.end + offset, start), end),
+            )
+            for word in local
+        ]
+        recovered = [
+            word for word in recovered if word.end - word.start >= _MIN_RECOVERED_WORD_SECONDS
+        ]
+        before = [word for word in words if word.end <= start]
+        after = [word for word in words if word.start >= end]
+        return _drop_adjacent_duplicates(recovered, before, after)
+
+    async def _recover_regions(
+        self,
+        pcm: bytes,
+        words: list[_Word],
+        regions: list[tuple[float, float]],
+        timeout: float,
+    ) -> list[_Word]:
+        """Return recovered gap words in time order, or none when recovery fails.
+
+        Recovery is optional: the first failing request cancels and drains its
+        siblings, and the chunk keeps its primary words.
+        """
+        tasks = [
+            asyncio.create_task(self._recover_region(pcm, words, region, timeout))
+            for region in regions
+        ]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        failure = next(
+            (task.exception() for task in tasks if task in done and task.exception() is not None),
+            None,
+        )
+        if failure is not None:
+            if not isinstance(failure, TimedAudioError):
+                for task in tasks:
+                    if task.cancelled() or task.exception() in (None, failure):
+                        continue
+                    failure.add_note(
+                        f"Secondary region transcription failure: {type(task.exception()).__name__}"
+                    )
+                raise failure
+            log.warning("Code-switch recovery degraded to primary words: %s", failure.code)
+            note_recovery_degraded()
+            return []
+        recovered = sorted(
+            (word for task in tasks for word in task.result()),
+            key=lambda word: (word.start, word.end),
+        )
+        try:
+            _check_word_order(sorted([*words, *recovered], key=lambda word: (word.start, word.end)))
+        except TimedAudioError as error:
+            log.warning("Code-switch recovery degraded to primary words: %s", error.code)
+            note_recovery_degraded()
+            return []
+        return recovered
 
     async def translate(self, text: str, language: str) -> str:
         if language not in ("en", "ko"):

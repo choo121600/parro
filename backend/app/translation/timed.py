@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -15,6 +16,21 @@ MAX_INPUT_SECONDS = 8
 MAX_TTS_SECONDS = 30
 TRANSLATION_TIMEOUT_SECONDS = 20
 TTS_TIMEOUT_SECONDS = 30
+# Whole-chunk transcription budget the room runtime enforces around
+# SegmentProvider.transcribe; providers plan internal requests against it.
+TRANSCRIBE_TIMEOUT_SECONDS = 30
+# Event counter of optional code-switch recoveries a provider abandoned (the
+# chunk kept its primary words). The runtime binds one per microphone
+# connection in that connection's preparation task.
+recovery_degraded: ContextVar[list[int] | None] = ContextVar("recovery_degraded", default=None)
+
+
+def note_recovery_degraded() -> None:
+    counter = recovery_degraded.get()
+    if counter is not None:
+        counter[0] += 1
+
+
 _MAX_PREPARED_IN_FLIGHT = 4
 _MAX_TTS_BYTES = SAMPLE_RATE * SAMPLE_WIDTH_BYTES * MAX_TTS_SECONDS
 

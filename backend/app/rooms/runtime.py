@@ -22,7 +22,7 @@ from app.media.broadcast import BroadcastHub
 from app.media.live import LiveKitPublisher, MediaUnavailableError
 from app.reliability import await_finalization, finalize_resources
 from app.rooms.service import RoomConflictError
-from app.translation.timed import prepare_segments
+from app.translation.timed import TRANSCRIBE_TIMEOUT_SECONDS, prepare_segments, recovery_degraded
 
 log = logging.getLogger(__name__)
 RATE = 24000
@@ -76,6 +76,8 @@ class MicrophoneInput:
     sequence: int = 0
     active: bool = True
     opened_at: float = field(default_factory=time.monotonic)
+    # Optional code-switch recoveries the provider abandoned (primary words kept).
+    recovery_degraded: list[int] = field(default_factory=lambda: [0])
 
 
 class AudioRuntime:
@@ -103,6 +105,7 @@ class AudioRuntime:
             "provider_state": "idle" if self.supported else "unavailable",
             "media_state": "idle" if self.supported else "unavailable",
             "error": None,
+            "recovery_degraded": 0,
             **self.health.get(room_id, {}),
         }
 
@@ -194,7 +197,8 @@ class AudioRuntime:
             source.speech_start += chunk_bytes // 2
             source.silence_samples = 0
             if source.queue.full():
-                self.health[source.room_id] = {"provider_state": "error", "media_state": "stopped", "error": "audio_backlog_limit"}
+                self.health[source.room_id] = {"provider_state": "error", "media_state": "stopped", "error": "audio_backlog_limit",
+                                               "recovery_degraded": source.recovery_degraded[0]}
                 await self._notify(source.room_id, {"type": "gap", "generation": source.generation, "reason": "audio_backlog_limit"})
                 raise ValueError("Audio processing cannot keep up. Stop and retry.")
             source.queue.put_nowait(chunk)
@@ -231,6 +235,7 @@ class AudioRuntime:
                 self.health[source.room_id].update(media_state="ready", error=None)
 
         async def prepare():
+            recovery_degraded.set(source.recovery_degraded)  # this task's context only
             while source.active:
                 chunk = await source.queue.get()
                 completion = ChunkCompletion()
@@ -239,7 +244,13 @@ class AudioRuntime:
                 try:
                     await guard()
                     self.health[source.room_id]["provider_state"] = "processing"
-                    spans = await asyncio.wait_for(self.provider.transcribe(chunk.pcm, RATE), timeout=30)
+                    try:
+                        spans = await asyncio.wait_for(
+                            self.provider.transcribe(chunk.pcm, RATE), timeout=TRANSCRIBE_TIMEOUT_SECONDS,
+                        )
+                    finally:
+                        if self.inputs.get(source.room_id) is source:
+                            self.health[source.room_id]["recovery_degraded"] = source.recovery_degraded[0]
                     await guard()
                     if not spans:
                         self.health[source.room_id]["provider_state"] = "ready"

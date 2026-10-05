@@ -8,7 +8,7 @@ import pytest
 from app.reliability import finalize_resources
 from app.rooms.runtime import AudioRuntime, SpeechChunk
 from app.translation.providers.openai_timed import OpenAITimedInterpreter
-from app.translation.timed import TimedSpan
+from app.translation.timed import TRANSCRIBE_TIMEOUT_SECONDS, TimedSpan, note_recovery_degraded
 
 
 class Rooms:
@@ -678,5 +678,52 @@ async def test_provider_processing_covers_translation_and_synthesis(monkeypatch)
         await asyncio.wait_for(source.queue.join(), 2)
         assert runtime.status("room")["provider_state"] == "ready"
         assert source.sequence == 1
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_degraded_recoveries_are_counted_per_room_without_leaking(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+
+    async def transcribe(pcm, rate):
+        note_recovery_degraded()
+        note_recovery_degraded()
+        return [TimedSpan(0, len(pcm) // 2, "en", "confirmed")]
+
+    provider.transcribe = transcribe
+    try:
+        assert runtime.status("room")["recovery_degraded"] == 0
+        enqueue_chunks(source, 1)
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert runtime.status("room")["recovery_degraded"] == 2
+        assert runtime.status("room")["provider_state"] == "ready"
+        assert runtime.status("other-room")["recovery_degraded"] == 0
+        note_recovery_degraded()  # Outside a room task: no counter is bound.
+        assert source.recovery_degraded == [2]
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_bounds_transcription_by_the_shared_budget(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    timeouts = []
+    wait_for = asyncio.wait_for
+
+    async def recording_wait_for(awaitable, timeout):
+        if getattr(awaitable, "__qualname__", "").endswith("transcribe"):
+            timeouts.append(timeout)
+        return await wait_for(awaitable, timeout)
+
+    async def transcribe(pcm, rate):
+        return []
+
+    provider.transcribe = transcribe
+    monkeypatch.setattr("app.rooms.runtime.asyncio.wait_for", recording_wait_for)
+    try:
+        enqueue_chunks(source, 1)
+        await wait_for(source.queue.join(), 2)
+        assert timeouts == [TRANSCRIBE_TIMEOUT_SECONDS]
     finally:
         await runtime.close()
