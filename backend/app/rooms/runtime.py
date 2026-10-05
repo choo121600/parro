@@ -350,11 +350,24 @@ class AudioRuntime:
                         self.health[source.room_id]["provider_state"] = "processing"
                         try:
                             spans = await await_head()
+                            await guard()
+                            if not spans:
+                                failures = 0
+                                self.health[source.room_id]["provider_state"] = "ready"
+                                await settle_draft(chunk)
+                                continue
+                            # Captions go out as soon as text is ready; speech synthesis belongs to
+                            # the optional audio branch below.
+                            prepared = prepare_segments(chunk.pcm, spans, self.provider, source.sequence, RATE,
+                                                        synthesize=False)
+                            segments = [segment async for segment in prepared]
                         except (TimedAudioError, TimeoutError) as error:
+                            # One utterance's transcription/translation failing skips only
+                            # that utterance; repeated failure means the provider is down.
                             failures += 1
                             if failures >= MAX_CONSECUTIVE_TRANSCRIPTION_FAILURES:
                                 raise
-                            log.warning("Utterance transcription skipped (%s)", getattr(error, "code", type(error).__name__))
+                            log.warning("Utterance skipped (%s)", getattr(error, "code", type(error).__name__))
                             await guard()
                             for language in ("en", "ko"):
                                 await emit(language, {"type": "gap", "room_id": source.room_id,
@@ -363,15 +376,7 @@ class AudioRuntime:
                             await settle_draft(chunk)
                             continue
                         failures = 0
-                        await guard()
-                        if not spans:
-                            self.health[source.room_id]["provider_state"] = "ready"
-                            await settle_draft(chunk)
-                            continue
-                        # Captions go out as soon as text is ready; speech synthesis belongs to
-                        # the optional audio branch below.
-                        prepared = prepare_segments(chunk.pcm, spans, self.provider, source.sequence, RATE, synthesize=False)
-                        async for segment in prepared:
+                        for segment in segments:
                             await guard()
                             if source.drafts:
                                 source.drafts.finalize(chunk.utterance)  # No draft may follow a confirmed caption.

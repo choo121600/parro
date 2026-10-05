@@ -390,6 +390,25 @@ def _spans_from_words(
     return spans
 
 
+def _resolve_unknown_primary(labels: list[str], from_recovery: list[bool]) -> list[str]:
+    """Primary words the labeler could not place join the nearest labeled word.
+
+    A filler or noise word labeled unknown must not drop the whole utterance's
+    captions; it is captioned with the language of the speech around it
+    (preceding word first). Recovered words keep their own drop rule.
+    """
+    resolved = list(labels)
+    known = [index for index, label in enumerate(labels) if label in SUPPORTED_LANGUAGES]
+    if not known:
+        return resolved
+    for index, label in enumerate(labels):
+        if label in SUPPORTED_LANGUAGES or from_recovery[index]:
+            continue
+        before = [k for k in known if k < index]
+        resolved[index] = labels[before[-1]] if before else labels[next(k for k in known if k > index)]
+    return resolved
+
+
 class OpenAITimedInterpreter:
     """Whisper timed STT plus contextual language labels and text/PCM output."""
 
@@ -450,6 +469,9 @@ class OpenAITimedInterpreter:
             raise
         except Exception:
             raise TimedAudioError("language_labeling_failed") from None
+        labels = _resolve_unknown_primary(labels, [from_recovery for _, from_recovery in tagged])
+        if not any(label in SUPPORTED_LANGUAGES for label in labels):
+            return []  # Nothing routable (e.g. a lone filler or noise word): no caption.
         if recovered:
             # Recovered words are optional: one the span pipeline cannot route
             # (an unknown language) is dropped, and spans that still fail to

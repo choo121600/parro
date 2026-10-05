@@ -856,3 +856,31 @@ async def test_failed_utterance_transcription_is_skipped_until_failures_repeat(m
     finally:
         with pytest.raises(BaseExceptionGroup):
             await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_utterance_translation_is_skipped_not_fatal(monkeypatch):
+    runtime, source, provider, rooms = await open_runtime(monkeypatch)
+    korean = runtime.hub.subscribe("room", "ko")
+    outcomes = ["fail", "ok"]
+
+    async def transcribe(pcm, rate):
+        return [TimedSpan(0, len(pcm) // 2, "en", "hello")]
+
+    async def translate(text, language):
+        if outcomes.pop(0) == "fail":
+            raise RuntimeError("translation down")
+        return f"{language}: {text}"
+
+    provider.transcribe = transcribe
+    provider.translate = translate
+    try:
+        enqueue_chunks(source, 2)
+        await asyncio.wait_for(source.queue.join(), 2)
+        rows = [korean.queue.get_nowait() for _ in range(korean.queue.qsize())]
+        assert [(row["type"], row.get("reason")) for row in rows if row["type"] in ("gap", "caption")] == [
+            ("gap", "transcription_unavailable"), ("caption", None),
+        ]
+        assert rooms.running and source.active
+    finally:
+        await runtime.close()

@@ -676,7 +676,7 @@ async def test_recovered_words_breaking_span_building_fall_back_to_primary_spans
 
 
 @pytest.mark.asyncio
-async def test_primary_word_labeled_unknown_still_fails_closed(monkeypatch):
+async def test_primary_word_labeled_unknown_joins_the_preceding_language(monkeypatch):
     pcm = _voiced(_CODE_SWITCHED)
     script = {
         round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
@@ -689,10 +689,15 @@ async def test_primary_word_labeled_unknown_still_fails_closed(monkeypatch):
 
     spans = await interpreter.transcribe(pcm)
 
-    assert [span.language for span in spans] == ["ko", "unknown", "en"]
-    with pytest.raises(TimedAudioError) as error:
-        await _prepare_all(pcm, spans)
-    assert error.value.code == "unknown_language"
+    assert [span.language for span in spans] == ["ko", "en"]
+    assert len(await _prepare_all(pcm, spans)) == 2
+
+
+@pytest.mark.asyncio
+async def test_utterance_with_only_unknown_words_has_no_captions(monkeypatch):
+    words = [{"word": " Hmm", "start": 0.1, "end": 0.5}]
+    interpreter, _ = _interpreter(monkeypatch, words, _labels("unknown"))
+    assert await interpreter.transcribe(_voiced([(0.0, 1.0, True)])) == []
 
 
 @pytest.mark.asyncio
