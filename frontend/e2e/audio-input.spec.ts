@@ -90,7 +90,7 @@ test("browser audio input reaches the room, respects owner and control lifecycle
   expect((await speakerContext.cookies(WEB_ORIGIN)).some((cookie) => cookie.name === "parro_admin_session")).toBe(false);
   const speaker = await speakerContext.newPage();
   await speaker.goto(`${WEB_ORIGIN}/speaker/#invite=${encodeURIComponent(invite.secret)}`);
-  const speakerAudio = speaker.locator('section[aria-label="음성 통역과 상태"]');
+  const speakerAudio = speaker.locator('section[aria-label="실시간 자막과 통역 상태"]');
   await expect(speaker.getByRole("button", { name: "마이크 연결 / Connect microphone" })).toBeVisible();
   await expect(speakerAudio.getByRole("button", { name: "통역 시작 / Start interpretation" })).toHaveCount(0);
   await expect(speakerAudio.getByRole("button", { name: "통역 정지 / Stop interpretation" })).toHaveCount(0);
@@ -131,7 +131,7 @@ test("browser audio input reaches the room, respects owner and control lifecycle
 
   // Exercise the organizer UI's explicit delegation and reclaim; never activate either interpretation button.
   await page.goto(`${WEB_ORIGIN}/organizer/?event=${event.id}&room=${roomId}`);
-  const organizerAudio = page.locator('section[aria-label="음성 통역과 상태"]');
+  const organizerAudio = page.locator('section[aria-label="실시간 자막과 통역 상태"]');
   await expect(organizerAudio).toBeVisible();
   await expect(organizerAudio.getByRole("button", { name: "발표자에게 제어 위임" })).toBeEnabled();
   await expect(organizerAudio.getByRole("button", { name: "제어권 갱신" })).toBeVisible();

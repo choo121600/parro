@@ -290,9 +290,9 @@ test("audience receives only the selected room and language from local LiveKit R
     await audience.goto(`/audience/?event=${encodeURIComponent(event.join_token)}&room=${encodeURIComponent(roomA!.id)}`);
     await audience.getByRole("button", { name: "한국어 Korean · 한국어" }).click();
     await expect(audience.getByRole("heading", { name: /Isolated RTC playback probe · RTC Room A/ })).toBeVisible();
-    const audio = audience.locator('section[aria-label="음성 통역과 상태"]');
+    const audio = audience.locator('section[aria-label="실시간 자막과 통역 상태"]');
     await expect(audio.getByRole("button", { name: "통역 시작 / Start interpretation" })).toHaveCount(0);
-    await expect(audio.getByText("운영 요청 / Requested: 정지 / Stopped", { exact: true })).toBeVisible();
+    await expect(audio.getByRole("log", { name: "실시간 자막 / Live captions" })).toContainText("통역이 시작되면");
     await expect(audio.getByRole("button", { name: "듣기 / Listen · 재생 허용" })).toBeEnabled();
     const firstPeerCount = (await peerSnapshots(audience)).length;
     const firstTokenResponse = audience.waitForResponse((response) =>
@@ -444,7 +444,7 @@ test("listener owner retries initial rejection and terminal disconnect with one 
   }));
 
   await page.goto("/audience/?event=lifecycle&room=lifecycle-room");
-  const audio = page.locator('section[aria-label="음성 통역과 상태"]');
+  const audio = page.locator('section[aria-label="실시간 자막과 통역 상태"]');
   const listen = audio.getByRole("button", { name: "듣기 / Listen · 재생 허용" });
   const stop = audio.getByRole("button", { name: "청취 중지 / Stop listening" });
   await expect(listen).toBeEnabled();

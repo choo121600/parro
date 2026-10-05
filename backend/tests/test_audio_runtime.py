@@ -288,6 +288,8 @@ async def test_original_and_translated_segments_reach_language_outputs_in_order(
         captions = [message for message in messages if message["type"] == "caption"]
         assert [caption["sequence"] for caption in captions] == [0, 1]
         assert [caption["text"] for caption in captions] == ["hello", "en: 안녕"]
+        assert [caption["original_text"] for caption in captions] == ["hello", "안녕"]
+        assert [caption["source_language"] for caption in captions] == ["en", "ko"]
         assert unrelated.queue.empty()
     finally:
         await runtime.close()

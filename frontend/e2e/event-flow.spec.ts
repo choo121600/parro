@@ -46,7 +46,7 @@ test("three-room event survives refresh, questions stay isolated, invites revoke
     await expect(page.locator(".question-card")).toContainText(`[E2E] ${room.title}`);
     await expect(page.locator(".question-card")).toContainText("번역 없음");
   }
-  await expect(audience.getByText("오디오 통역은 아직 제공되지 않습니다.", { exact: true })).toBeVisible();
+  await expect(audience.getByText("통역 기능이 아직 설정되지 않았습니다. / Interpretation is not configured yet.", { exact: true })).toBeVisible();
   expect(await audience.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await audience.screenshot({ path: "test-results/audience-mobile-stage1.png", fullPage: true });
   await audience.reload();

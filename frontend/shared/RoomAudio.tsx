@@ -5,6 +5,9 @@ import type { startListening, startMicrophone } from "./audio";
 interface Props { roomId: string; role: Role; session: SessionInfo; language?: Language }
 type MicHandle = Awaited<ReturnType<typeof startMicrophone>>;
 type ListenerHandle = Awaited<ReturnType<typeof startListening>>;
+interface Caption { sequence: number; text: string; original: string; sourceLanguage: Language }
+
+const LANGUAGE_LABEL: Record<Language, string> = { ko: "한국어", en: "English" };
 
 export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   const [state, setState] = useState<RoomState | null>(null);
@@ -13,7 +16,11 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   const [streamStatus, setStreamStatus] = useState("connecting");
   const [micStatus, setMicStatus] = useState("stopped");
   const [playbackStatus, setPlaybackStatus] = useState("stopped");
-  const [captions, setCaptions] = useState<string[]>([]);
+  const [captions, setCaptions] = useState<Caption[]>([]);
+  const [captionLanguage, setCaptionLanguage] = useState<Language>(language);
+  const [showOriginal, setShowOriginal] = useState(false);
+  const captionPanel = useRef<HTMLDivElement | null>(null);
+  const captionLog = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef<RoomState | null>(null);
   const lifetime = useRef(new AbortController());
   const microphone = useRef<MicHandle | null>(null);
@@ -30,6 +37,26 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   useEffect(() => {
     const controller = new AbortController();
     lifetime.current = controller;
+    return () => {
+      // Stop media before asynchronous server cleanup: no sound from an old room.
+      controller.abort();
+      void microphone.current?.stop();
+      void listener.current?.stop();
+      microphone.current = null;
+      listener.current = null;
+      listenerAttempt.current = null;
+      if (role === "speaker" && generation.current !== null) {
+        void api.releaseSource(roomId, generation.current).catch(() => { /* Expired generation cannot release its replacement. */ });
+      }
+    };
+  }, [roomId, role, language]);
+
+  // The caption stream is separate from the media lifetime so a speaker or
+  // organizer can switch the caption language without dropping the microphone.
+  useEffect(() => {
+    const life = lifetime.current;
+    const controller = new AbortController();
+    setCaptions([]);
     let socket: WebSocket | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let retries = 0;
@@ -40,7 +67,7 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
       const url = new URL(`/api/rooms/${encodeURIComponent(roomId)}/stream`, location.origin);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       url.searchParams.set("role", role);
-      url.searchParams.set("language", language);
+      url.searchParams.set("language", captionLanguage);
       socket = new WebSocket(url);
       socket.onopen = () => { if (!controller.signal.aborted) { setStreamStatus("connected"); retries = 0; } };
       socket.onmessage = (event) => {
@@ -52,7 +79,13 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
             if (message.generation !== lastGeneration) { lastGeneration = message.generation; lastSequence = -1; }
             if (typeof message.text === "string" && message.sequence > lastSequence) {
               lastSequence = message.sequence;
-              setCaptions((old) => [...old.slice(-19), message.text]);
+              const caption: Caption = {
+                sequence: message.sequence,
+                text: message.text,
+                original: typeof message.original_text === "string" ? message.original_text : message.text,
+                sourceLanguage: message.source_language === "en" ? "en" : "ko",
+              };
+              setCaptions((old) => [...old.slice(-49), caption]);
             }
           }
           if (message.type === "reset") setCaptions([]);
@@ -64,6 +97,7 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
         setStreamStatus("disconnected");
         if (event.code === 4403) {
           controller.abort();
+          life.abort();
           void microphone.current?.stop();
           void listener.current?.stop();
           setError("방 접근 권한이 만료되거나 회수되었습니다. / Room access expired or revoked.");
@@ -77,20 +111,16 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
       if (!controller.signal.aborted) { update(value); connect(); }
     }).catch((failure) => { if (!controller.signal.aborted) setError(String(failure)); });
     return () => {
-      // Stop media before asynchronous server cleanup: no sound from an old room.
       controller.abort();
-      void microphone.current?.stop();
-      void listener.current?.stop();
-      microphone.current = null;
-      listener.current = null;
-      listenerAttempt.current = null;
       clearTimeout(timer);
       socket?.close();
-      if (role === "speaker" && generation.current !== null) {
-        void api.releaseSource(roomId, generation.current).catch(() => { /* Expired generation cannot release its replacement. */ });
-      }
     };
-  }, [roomId, role, language]);
+  }, [roomId, role, language, captionLanguage]);
+
+  useEffect(() => {
+    const log = captionLog.current;
+    if (log) log.scrollTop = log.scrollHeight;
+  }, [captions, showOriginal]);
 
   useEffect(() => {
     if (role !== "speaker" || !state?.can_control) return;
@@ -180,20 +210,49 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
     }
   }
 
-  return <section className="card" aria-label="음성 통역과 상태">
-    <div className="card-head"><div><p className="section-kicker">Interpretation · Live room state</p><h2>음성 통역 / Interpretation</h2></div></div>
-    {!state ? <p role="status">방 상태 확인 중… / Checking room…</p> : !state.audio_supported ?
-      <p role="status">오디오 통역은 아직 제공되지 않습니다.</p> : <>
-      <p className="field-hint">발표 음성은 외부 AI 제공자에게 전송됩니다. 녹음은 제공하지 않습니다. Speech is sent to the configured AI provider; recording is not provided.</p>
-      <p className="field-hint">수신된 마이크 입력 / Received microphone samples: {state.input_samples}</p>
-      <dl className="question-meta"><div>제어 / Control: {state.control_holder === "admin" ? "운영자 / Organizer" : "위임된 발표자 / Delegated speaker"}</div><div>운영 요청 / Requested: {state.running ? "시작 / Started" : "정지 / Stopped"}</div><div>마이크 연결 / Mic: {state.input_connected ? "연결됨 / Connected" : "대기 / Waiting"}</div><div>AI: {state.provider_state}</div><div>Media: {state.media_state}</div><div>상태 연결 / Status: {streamStatus}</div></dl>
+  const waitingText = !state ? "방 상태 확인 중… / Checking room…"
+    : !state.running ? "통역이 시작되면 발표 내용이 여기에 자막으로 표시됩니다. / Captions appear here once interpretation starts."
+    : !state.input_connected ? "발표자 마이크 연결을 기다리는 중입니다. / Waiting for the speaker's microphone."
+    : "발표를 듣는 중… 첫 자막은 몇 초 뒤에 나타납니다. / Listening… the first caption appears in a few seconds.";
+
+  function toggleFullscreen() {
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void captionPanel.current?.requestFullscreen?.();
+  }
+
+  return <section className="card" aria-label="실시간 자막과 통역 상태">
+    <div className="card-head"><div><p className="section-kicker">Live captions · 실시간 자막</p><h2>실시간 자막 <span className="muted">/ Live captions</span></h2></div>{state?.running && <span className="status-pill complete">진행 중 · Live</span>}</div>
+    <div className="caption-panel" ref={captionPanel}>
+      <div className="caption-toolbar">
+        {role === "audience" ? <span className="language-pill">{LANGUAGE_LABEL[captionLanguage]}</span> :
+          <label className="caption-toggle">자막 언어 / Language <select className="input input-compact" value={captionLanguage} onChange={(event) => setCaptionLanguage(event.target.value as Language)}><option value="ko">한국어</option><option value="en">English</option></select></label>}
+        <label className="caption-toggle"><input type="checkbox" checked={showOriginal} onChange={(event) => setShowOriginal(event.target.checked)} /> 원문 함께 보기 / Show original</label>
+        <button className="btn btn-secondary btn-small" type="button" onClick={toggleFullscreen}>전체 화면 / Full screen</button>
+      </div>
+      <div className="caption-log" ref={captionLog} role="log" aria-live="polite" aria-label="실시간 자막 / Live captions">
+        {captions.length === 0 ? <p className="caption-placeholder">{waitingText}</p> : captions.map((caption) => <div className="caption-line" key={caption.sequence}>
+          <p className="caption-text">{caption.text}</p>
+          {showOriginal && caption.sourceLanguage !== captionLanguage && <p className="caption-original">{LANGUAGE_LABEL[caption.sourceLanguage]} · {caption.original}</p>}
+        </div>)}
+      </div>
+    </div>
+    {state && !state.audio_supported && <p className="field-hint mt-12">통역 기능이 아직 설정되지 않았습니다. / Interpretation is not configured yet.</p>}
+    {state?.audio_supported && <>
+      <p className="field-hint mt-12">발표 음성은 자막 생성을 위해 외부 AI 제공자에게 전송됩니다. 녹음은 제공하지 않습니다. Speech is sent to the configured AI provider for captions; recording is not provided.</p>
+      {role !== "audience" && <>
+        <p className="field-hint">수신된 마이크 입력 / Received microphone samples: {state.input_samples}</p>
+        <dl className="question-meta"><div>제어 / Control: {state.control_holder === "admin" ? "운영자 / Organizer" : "위임된 발표자 / Delegated speaker"}</div><div>운영 요청 / Requested: {state.running ? "시작 / Started" : "정지 / Stopped"}</div><div>마이크 연결 / Mic: {state.input_connected ? "연결됨 / Connected" : "대기 / Waiting"}</div><div>AI: {state.provider_state}</div><div>Media: {state.media_state}</div><div>상태 연결 / Status: {streamStatus}</div></dl>
+      </>}
       {role === "speaker" && <div className="button-row mt-12"><button className="btn btn-primary" disabled={busy || Boolean(microphone.current)} onClick={() => void action(enableMicrophone)}>마이크 연결 / Connect microphone</button><button className="btn btn-secondary" disabled={busy || !microphone.current} onClick={() => void action(stopMicrophone)}>마이크 끄기 / Disconnect microphone</button><span role="status">마이크 / Microphone: {micStatus}</span></div>}
       {role !== "audience" && state.can_control && <div className="button-row mt-12"><button className="btn btn-primary" disabled={busy || state.running || !state.source_ready} onClick={() => void action(() => api.command(roomId, role, state.control_epoch, "start", newClientRequestId()))}>통역 시작 / Start interpretation</button><button className="btn btn-danger" disabled={busy || !state.running} onClick={() => void action(() => api.command(roomId, role, state.control_epoch, "stop", newClientRequestId()))}>통역 정지 / Stop interpretation</button></div>}
       {role === "admin" && <div className="button-row mt-12"><button className="btn btn-secondary" disabled={busy || !state.source_owner_id || state.control_holder === "speaker"} onClick={() => void action(() => api.delegateControl(roomId, state.control_epoch, state.source_owner_id!))}>발표자에게 제어 위임</button><button className="btn btn-secondary" disabled={busy} onClick={() => void action(() => api.reclaimControl(roomId, state.control_epoch))}>{state.control_holder === "admin" ? "제어권 갱신" : "제어권 회수"}</button></div>}
-      {role === "audience" && <div className="button-row mt-12"><button className="btn btn-primary" disabled={busy} onClick={() => void action(enableListener)}>듣기 / Listen · 재생 허용</button><button className="btn btn-secondary" disabled={!listener.current} onClick={() => { const handle = listener.current; listener.current = null; listenerAttempt.current = null; void handle?.stop(); setPlaybackStatus("stopped"); }}>청취 중지 / Stop listening</button><span role="status">재생 / Playback: {playbackStatus}</span></div>}
+      {role === "audience" && <div className="audio-option mt-12" role="group" aria-label="음성 듣기 (선택) / Optional audio">
+        <p className="audio-option-title">음성으로도 듣기 (선택) / Also listen to audio (optional)</p>
+        <p className="field-hint">자막과 함께 원음과 통역 음성을 들을 수 있습니다. 이어폰 사용을 권장합니다. / Hear the original and interpreted audio alongside captions; earphones recommended.</p>
+        <div className="button-row"><button className="btn btn-secondary" disabled={busy} onClick={() => void action(enableListener)}>듣기 / Listen · 재생 허용</button><button className="btn btn-secondary" disabled={!listener.current} onClick={() => { const handle = listener.current; listener.current = null; listenerAttempt.current = null; void handle?.stop(); setPlaybackStatus("stopped"); }}>청취 중지 / Stop listening</button><span role="status">재생 / Playback: {playbackStatus}</span></div>
+      </div>}
       {state.error && <p className="notice warning" role="status">{state.error} · 연결/권한을 확인하고 다시 시도하세요.</p>}
     </>}
     {error && <p className="notice error" role="alert">{error}</p>}
-    {captions.length > 0 && <div className="mt-12" role="log" aria-label="통역 자막 / Interpretation captions">{captions.map((text, index) => <p key={index}>{text}</p>)}</div>}
   </section>;
 }

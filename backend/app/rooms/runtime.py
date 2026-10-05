@@ -264,6 +264,7 @@ class AudioRuntime:
                                 "type": "caption", "room_id": source.room_id,
                                 "generation": source.generation, "sequence": segment.sequence,
                                 "text": segment.texts[language], "source_language": segment.span.language,
+                                "original_text": segment.texts[segment.span.language],
                                 "source_start": chunk.source_start + segment.span.start_sample,
                                 "source_end": chunk.source_start + segment.span.end_sample,
                                 "confirmed": True,

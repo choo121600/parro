@@ -12,8 +12,12 @@ configurable rooms, public event/room QR links, revocable speaker invitations,
 and text questions with automatic moderation lists. Room IDs and QR links remain
 stable when speakers change. The existing `airflow asia meetup` data is retained.
 
+The primary audience output is live text captions: each listener sees the
+speech in their chosen language (original for same-language spans, translation
+otherwise), with an optional original-text view and a full-screen display mode.
 The audio path includes browser PCM capture, explicit operator/delegated control,
-timed English/Korean interpretation and two ordered LiveKit audio programs.
+timed English/Korean interpretation and, optionally for listeners, two ordered
+LiveKit audio programs.
 A connected socket is not an active interpretation session: microphone input,
 AI processing, media transport and browser playback have separate states.
 Missing provider/media configuration is explicitly unavailable.
@@ -35,7 +39,7 @@ uv sync --extra dev
 uv run python -m app.admin
 ```
 
-The last command prompts for a password (at least 12 characters) without putting
+The last command prompts for a password (at least 10 characters) without putting
 it in shell history. Set `PARRO_ADMIN_USERNAME` in `.env` and copy the generated
 `PARRO_ADMIN_PASSWORD_HASH='...'` line there. Keep the single quotes: Argon2 hashes
 contain dollar signs that Compose would otherwise interpolate. There is no
