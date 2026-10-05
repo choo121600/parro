@@ -7,6 +7,8 @@ guessable).
 
 from __future__ import annotations
 
+import json
+
 import secrets
 import uuid
 from collections.abc import Sequence
@@ -169,3 +171,28 @@ async def add_participant(conn: aiosqlite.Connection, event_id: str, chosen_lang
 async def list_sessions(conn: aiosqlite.Connection, event_id: str) -> list[dict]:
     cur = await conn.execute("SELECT id, title, is_live FROM sessions WHERE event_id=? ORDER BY title", (event_id,))
     return [{"id": r["id"], "title": r["title"], "is_live": bool(r["is_live"])} for r in await cur.fetchall()]
+
+
+async def get_glossary(conn: aiosqlite.Connection, event_id: str) -> list[dict]:
+    cur = await conn.execute("SELECT entries FROM event_glossaries WHERE event_id=?", (event_id,))
+    row = await cur.fetchone()
+    return json.loads(row["entries"]) if row else []
+
+
+async def set_glossary(conn: aiosqlite.Connection, event_id: str, entries: list[dict]) -> list[dict]:
+    await conn.execute(
+        "INSERT INTO event_glossaries (event_id, entries) VALUES (?, ?) "
+        "ON CONFLICT(event_id) DO UPDATE SET entries=excluded.entries",
+        (event_id, json.dumps(entries, ensure_ascii=False)),
+    )
+    await conn.commit()
+    return entries
+
+
+async def get_room_glossary(conn: aiosqlite.Connection, room_id: str) -> list[dict]:
+    cur = await conn.execute(
+        "SELECT g.entries FROM sessions s JOIN event_glossaries g ON g.event_id = s.event_id WHERE s.id=?",
+        (room_id,),
+    )
+    row = await cur.fetchone()
+    return json.loads(row["entries"]) if row else []

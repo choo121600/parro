@@ -103,6 +103,11 @@ CREATE TABLE IF NOT EXISTS room_sources (
     heartbeat_at TEXT,
     lease_expires_at TEXT
 );
+-- Live caption terminology per event (additive): JSON [{"term", "translation"}].
+CREATE TABLE IF NOT EXISTS event_glossaries (
+    event_id TEXT PRIMARY KEY REFERENCES events(id),
+    entries TEXT NOT NULL DEFAULT '[]'
+);
 CREATE TABLE IF NOT EXISTS room_command_history (
     room_id TEXT NOT NULL REFERENCES sessions(id),
     control_epoch INTEGER NOT NULL CHECK (control_epoch >= 0),

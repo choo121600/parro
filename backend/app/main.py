@@ -13,6 +13,7 @@ from app.api.audio_routes import router as audio_router
 from app.auth import SessionService
 from app.config import Settings
 from app.db import connect
+from app.events import repo as events_repo
 from app.qna.service import QnAService
 from app.reliability import finalize_resources
 from app.rooms.runtime import AudioRuntime
@@ -53,9 +54,13 @@ async def lifespan(app: FastAPI):
             interpreter = OpenAITimedInterpreter(
                 config.openai_api_key, translation_model=os.getenv("OPENAI_TRANSLATION_MODEL", "gpt-4o-mini"),
             )
+        async def room_glossary(room_id: str) -> list[dict]:
+            async with app.state.db_lock:
+                return await events_repo.get_room_glossary(conn, room_id)
+
         audio = AudioRuntime(
             app.state.rooms, interpreter, config.livekit_url, config.livekit_api_key, config.livekit_api_secret,
-            drafts=os.getenv("PARRO_DRAFT_CAPTIONS", "1") != "0",
+            drafts=os.getenv("PARRO_DRAFT_CAPTIONS", "1") != "0", glossary=room_glossary,
         )
         app.state.audio = audio
         qna = QnAService(conn, translator.translate_to if translator else None, app.state.db_lock)

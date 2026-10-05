@@ -47,6 +47,12 @@ export interface Question {
   created_at: number | null;
 }
 
+/** Live caption terminology; an empty translation keeps the term as written. */
+export interface GlossaryEntry {
+  term: string;
+  translation: string;
+}
+
 export interface SpeakerInvite {
   id: string;
   room_id: string;
@@ -301,6 +307,19 @@ export const api = {
       signal,
       csrf: true,
       body: {},
+    });
+  },
+
+  getGlossary(eventId: string, signal?: AbortSignal): Promise<{ entries: GlossaryEntry[] }> {
+    return request<{ entries: GlossaryEntry[] }>("GET", `/events/${pathId(eventId)}/glossary`, { role: "admin", signal });
+  },
+
+  saveGlossary(eventId: string, entries: GlossaryEntry[], signal?: AbortSignal): Promise<{ entries: GlossaryEntry[] }> {
+    return request<{ entries: GlossaryEntry[] }>("POST", `/events/${pathId(eventId)}/glossary`, {
+      role: "admin",
+      signal,
+      csrf: true,
+      body: { entries },
     });
   },
 

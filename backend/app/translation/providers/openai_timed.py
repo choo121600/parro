@@ -410,6 +410,12 @@ def _resolve_unknown_primary(labels: list[str], from_recovery: list[bool]) -> li
     return resolved
 
 
+def _vocabulary_prompt(vocabulary: Sequence[str]) -> str:
+    """Whisper prompt biasing recognition toward an event's glossary spellings."""
+    words = [word for word in vocabulary if word.strip()]
+    return ("Glossary: " + ", ".join(words) + ".")[:800] if words else ""
+
+
 class OpenAITimedInterpreter:
     """Whisper timed STT plus contextual language labels and text/PCM output."""
 
@@ -420,7 +426,9 @@ class OpenAITimedInterpreter:
         self._translator = OpenAITextTranslator(api_key=api_key, model=translation_model)
         self._close_task: asyncio.Task | None = None
 
-    async def transcribe(self, pcm: bytes, sample_rate: int = SAMPLE_RATE) -> list[TimedSpan]:
+    async def transcribe(
+        self, pcm: bytes, sample_rate: int = SAMPLE_RATE, vocabulary: Sequence[str] = (),
+    ) -> list[TimedSpan]:
         if sample_rate != SAMPLE_RATE:
             raise TimedAudioError("unsupported_sample_rate")
         if not isinstance(pcm, bytes) or not pcm or len(pcm) % SAMPLE_WIDTH_BYTES:
@@ -432,8 +440,9 @@ class OpenAITimedInterpreter:
         duration = pcm_samples / sample_rate
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _TRANSCRIBE_DEADLINE_SECONDS
+        prompt = _vocabulary_prompt(vocabulary)
         response = await self._request_transcription(
-            pcm, granularities=["word"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS,
+            pcm, granularities=["word"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS, prompt=prompt,
         )
         # Breath or noise committed as an utterance yields no words: no caption.
         words = _read_native_words(response, duration, allow_empty=True)
@@ -453,7 +462,7 @@ class OpenAITimedInterpreter:
                 note_recovery_degraded()
             else:
                 recovered = await self._recover_regions(
-                    pcm, words, regions, min(_TRANSCRIPTION_TIMEOUT_SECONDS, budget),
+                    pcm, words, regions, min(_TRANSCRIPTION_TIMEOUT_SECONDS, budget), prompt,
                 )
         tagged = sorted(
             [*((word, False) for word in words), *((word, True) for word in recovered)],
@@ -500,7 +509,7 @@ class OpenAITimedInterpreter:
         return _spans_from_words(words, labels, pcm_samples)
 
     async def _request_transcription(
-        self, pcm: bytes, *, granularities: list[str], timeout: float,
+        self, pcm: bytes, *, granularities: list[str], timeout: float, prompt: str = "",
     ) -> Any:
         try:
             return await asyncio.wait_for(
@@ -509,6 +518,7 @@ class OpenAITimedInterpreter:
                     file=("audio.wav", _pcm_to_wav(pcm, SAMPLE_RATE), "audio/wav"),
                     response_format="verbose_json",
                     timestamp_granularities=granularities,
+                    **({"prompt": prompt} if prompt else {}),
                 ),
                 timeout=timeout,
             )
@@ -518,7 +528,7 @@ class OpenAITimedInterpreter:
             raise TimedAudioError("transcription_failed") from None
 
     async def _recover_region(
-        self, pcm: bytes, words: list[_Word], region: tuple[float, float], timeout: float,
+        self, pcm: bytes, words: list[_Word], region: tuple[float, float], timeout: float, prompt: str = "",
     ) -> list[_Word]:
         """Transcribe one uncovered gap; returned words carry chunk-relative times."""
         start, end = region
@@ -527,6 +537,7 @@ class OpenAITimedInterpreter:
             pcm[first * SAMPLE_WIDTH_BYTES:last * SAMPLE_WIDTH_BYTES],
             granularities=["word", "segment"],
             timeout=timeout,
+            prompt=prompt,
         )
         local = _read_native_words(response, (last - first) / SAMPLE_RATE, allow_empty=True)
         local = _drop_non_speech(local, _non_speech_intervals(response))
@@ -552,6 +563,7 @@ class OpenAITimedInterpreter:
         words: list[_Word],
         regions: list[tuple[float, float]],
         timeout: float,
+        prompt: str = "",
     ) -> list[_Word]:
         """Return recovered gap words in time order, or none when recovery fails.
 
@@ -559,7 +571,7 @@ class OpenAITimedInterpreter:
         siblings, and the chunk keeps its primary words.
         """
         tasks = [
-            asyncio.create_task(self._recover_region(pcm, words, region, timeout))
+            asyncio.create_task(self._recover_region(pcm, words, region, timeout, prompt))
             for region in regions
         ]
         try:
@@ -596,12 +608,12 @@ class OpenAITimedInterpreter:
             return []
         return recovered
 
-    async def translate(self, text: str, language: str, context: Sequence[str] = ()) -> str:
+    async def translate(self, text: str, language: str, context: Sequence[str] = (), glossary: str = "") -> str:
         if language not in ("en", "ko"):
             raise TimedAudioError("unknown_language")
         try:
             translated = await asyncio.wait_for(
-                self._translator.translate_caption(text, language, context),
+                self._translator.translate_caption(text, language, context, glossary),
                 timeout=TRANSLATION_TIMEOUT_SECONDS,
             )
         except TimeoutError:
@@ -628,8 +640,8 @@ class OpenAITimedInterpreter:
         text = response if isinstance(response, str) else _field(response, "text")
         return text if isinstance(text, str) else ""
 
-    async def translate_draft(self, text: str, language: str) -> str:
-        return await self._translator.translate_partial(text, language)
+    async def translate_draft(self, text: str, language: str, glossary: str = "") -> str:
+        return await self._translator.translate_partial(text, language, glossary)
 
     async def synthesize(self, text: str, language: str) -> bytes:
         if language not in ("en", "ko"):

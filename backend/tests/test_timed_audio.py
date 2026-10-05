@@ -954,3 +954,28 @@ async def test_caption_translation_sends_context_separately_from_the_utterance(m
     )
     assert "Translate only the current utterance" in with_context[0]["content"]
     assert without[1]["content"] == "hello"
+
+
+def test_caption_glossary_instruction_and_vocabulary():
+    from app.translation.glossary import caption_glossary_instruction, glossary_vocabulary
+
+    assert caption_glossary_instruction([]) == ""
+    entries = [{"term": "Airflow", "translation": ""}, {"term": "DAG", "translation": "대그"},
+               {"term": "Task", "translation": "태스크"}]
+    assert caption_glossary_instruction(entries) == (
+        'Always render these terms with the given translation (in either direction): "DAG" -> "대그"; "Task" -> "태스크". '
+        'Keep these names and terms exactly as written, untranslated: "Airflow".'
+    )
+    assert glossary_vocabulary(entries) == ["Airflow", "DAG", "대그", "Task", "태스크"]
+
+
+@pytest.mark.asyncio
+async def test_glossary_vocabulary_is_sent_as_the_recognition_prompt(monkeypatch):
+    interpreter, client = _interpreter(monkeypatch, [{"word": " airflow", "start": 0.1, "end": 0.5}], _labels("en"))
+    await interpreter.transcribe(_voiced([(0.0, 1.0, True)]), vocabulary=["Airflow", "대그"])
+    await interpreter.transcribe(_voiced([(0.0, 1.0, True)]))
+    prompts = [call.get("prompt") for call in client.audio.transcriptions.calls]
+    # Gap-recovery requests of the same utterance carry the prompt as well.
+    with_glossary = len(prompts) // 2
+    assert prompts[:with_glossary] == ["Glossary: Airflow, 대그."] * with_glossary
+    assert prompts[with_glossary:] == [None] * with_glossary

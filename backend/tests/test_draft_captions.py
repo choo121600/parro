@@ -311,3 +311,27 @@ async def test_windowed_stream_survives_a_failed_window():
         assert await asyncio.wait_for(pending, 1) == DraftUpdate(0, "ok")
     finally:
         await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_draft_translation_uses_the_event_glossary_from_the_start(monkeypatch):
+    class GlossaryDraftProvider(DraftProvider):
+        async def translate_draft(self, text, language, glossary=""):
+            self.draft_translations.append((language, glossary))
+            return f"{language}~ {text}"
+
+    async def glossary(room):
+        return [{"term": "Airflow", "translation": ""}]
+
+    # The glossary is read when the microphone connects, before any utterance is confirmed.
+    runtime, source, provider, _ = await draft_runtime(monkeypatch, GlossaryDraftProvider(), glossary=glossary)
+    try:
+        await speak(runtime, source, voiced_frames=3, silent_frames=0)
+        for _ in range(100):
+            if provider.draft_translations:
+                break
+            await asyncio.sleep(0.01)
+        assert provider.draft_translations
+        assert all(instruction.endswith('"Airflow".') for _, instruction in provider.draft_translations)
+    finally:
+        await runtime.close()

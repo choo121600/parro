@@ -161,3 +161,31 @@ def test_invalid_rooms_do_not_create_partial_event(client):
     response = client.post("/api/events", headers=admin, json={"name": "Invalid", "rooms": [{"title": "Same"}, {"title": "Same"}]})
     assert response.status_code == 422
     assert client.get("/api/events", headers=admin).json() == []
+
+
+def test_admin_saves_event_glossary_for_live_captions(client):
+    admin = login(client)
+    event, rooms = create(client, admin)
+    url = f"/api/events/{event['id']}/glossary"
+    assert client.get(url, headers=admin).json() == {"entries": []}
+    entries = [{"term": " Airflow ", "translation": ""}, {"term": "DAG", "translation": "대그"}]
+    saved = client.post(url, headers=admin, json={"entries": entries})
+    assert saved.status_code == 200, saved.text
+    expected = [{"term": "Airflow", "translation": ""}, {"term": "DAG", "translation": "대그"}]
+    assert saved.json()["entries"] == expected
+    assert client.get(url, headers=admin).json()["entries"] == expected
+
+    from app.events import repo
+
+    # The runtime reads the room's event glossary through the same repository.
+    assert client.portal.call(repo.get_room_glossary, client.app.state.db, rooms[0]["id"]) == expected
+
+    duplicate = client.post(url, headers=admin, json={"entries": [{"term": "dag"}, {"term": "DAG"}]})
+    assert duplicate.status_code == 422 and duplicate.json()["detail"]["code"] == "duplicate_glossary_term"
+    assert client.post(url, headers=admin, json={"entries": [{"term": "   "}]}).status_code == 422
+    assert client.post(url, headers=admin, json={"entries": [{"term": "x" * 101}]}).status_code == 422
+    assert client.post(url, headers={**admin, "X-CSRF-Token": "wrong"}, json={"entries": []}).status_code == 403
+    audience = join(client, event)
+    assert client.get(url, headers=audience).status_code == 403
+    assert client.post("/api/events/missing/glossary", headers=admin, json={"entries": []}).status_code == 404
+    assert client.post(url, headers=admin, json={"entries": []}).json() == {"entries": []}

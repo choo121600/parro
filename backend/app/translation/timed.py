@@ -94,7 +94,7 @@ class PreparedSegment:
 
 
 class SegmentProvider(Protocol):
-    async def translate(self, text: str, language: str, context: Sequence[str] = ()) -> str: ...
+    async def translate(self, text: str, language: str, context: Sequence[str] = (), glossary: str = "") -> str: ...
 
     async def synthesize(self, text: str, language: str) -> bytes: ...
 
@@ -175,6 +175,7 @@ async def _prepare_one(
     sequence: int,
     synthesize: bool = True,
     context: Sequence[str] = (),
+    glossary: str = "",
 ) -> PreparedSegment:
     source_bytes = pcm[
         span.start_sample * SAMPLE_WIDTH_BYTES : span.end_sample * SAMPLE_WIDTH_BYTES
@@ -182,7 +183,8 @@ async def _prepare_one(
     target_language = "ko" if span.language == "en" else "en"
     try:
         translated_text = await asyncio.wait_for(
-            provider.translate(span.text, target_language, context),
+            # Only a configured glossary is passed, so providers without one keep their signature.
+            provider.translate(span.text, target_language, context, **({"glossary": glossary} if glossary else {})),
             timeout=TRANSLATION_TIMEOUT_SECONDS,
         )
     except TimeoutError:
@@ -221,6 +223,7 @@ async def prepare_segments(
     sample_rate: int = SAMPLE_RATE,
     synthesize: bool = True,
     context: Sequence[str] = (),
+    glossary: str = "",
 ) -> AsyncIterator[PreparedSegment]:
     """Prepare original/translated audio and yield in source speech order.
 
@@ -241,7 +244,7 @@ async def prepare_segments(
             # Each span is translated with the speech before it (earlier spans included).
             preceding = tuple([*context, *(item.text for item in spans[:next_index])][-TRANSLATION_CONTEXT_UTTERANCES:])
             pending[next_index] = asyncio.create_task(
-                _prepare_one(pcm, span, provider, first_sequence + next_index, synthesize, preceding)
+                _prepare_one(pcm, span, provider, first_sequence + next_index, synthesize, preceding, glossary)
             )
             next_index += 1
             if len(pending) >= _MAX_PREPARED_IN_FLIGHT:

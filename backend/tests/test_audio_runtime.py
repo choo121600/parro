@@ -966,3 +966,66 @@ async def test_short_fragments_separated_by_breaths_form_one_utterance(monkeypat
         assert len(lengths) == 2 and lengths[1] == pytest.approx(2.0 + 0.75, abs=0.3)
     finally:
         await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_event_glossary_reaches_recognition_and_translation_and_updates_live(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    glossary = [{"term": "Airflow", "translation": ""}]
+    runtime.glossary = lambda room: asyncio.sleep(0, list(glossary))
+    calls = []
+
+    async def transcribe(pcm, rate, vocabulary=()):
+        calls.append(("stt", tuple(vocabulary)))
+        return [TimedSpan(0, len(pcm) // 2, "en", "airflow dags")]
+
+    async def translate(text, language, context=(), glossary=""):
+        calls.append((language, glossary))
+        return f"{language}: {text}"
+
+    provider.transcribe = transcribe
+    provider.translate = translate
+    try:
+        enqueue_chunks(source, 1)
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert calls == [("stt", ("Airflow",)), ("ko", 'Keep these names and terms exactly as written, untranslated: "Airflow".')]
+        glossary.append({"term": "DAG", "translation": "대그"})
+        calls.clear()
+        enqueue_chunks(source, 1)
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert calls == [
+            ("stt", ("Airflow", "DAG", "대그")),
+            ("ko", 'Always render these terms with the given translation (in either direction): "DAG" -> "대그". '
+                   'Keep these names and terms exactly as written, untranslated: "Airflow".'),
+        ]
+        glossary.clear()
+        calls.clear()
+        enqueue_chunks(source, 1)
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert calls == [("stt", ()), ("ko", "")]  # An emptied glossary is no longer sent.
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_glossary_lookup_keeps_the_previous_glossary(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    source.glossary = ({"term": "Airflow", "translation": ""},)
+
+    async def broken(room):
+        raise RuntimeError("database busy")
+
+    runtime.glossary = broken
+    seen = []
+
+    async def transcribe(pcm, rate, vocabulary=()):
+        seen.append(tuple(vocabulary))
+        return [TimedSpan(0, len(pcm) // 2, "en", "hello")]
+
+    provider.transcribe = transcribe
+    try:
+        enqueue_chunks(source, 1)
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert seen == [("Airflow",)]
+    finally:
+        await runtime.close()

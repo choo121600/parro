@@ -100,3 +100,25 @@ test("room count is configurable and network failure preserves question text", a
   await expect(page.locator(".question-card")).toHaveCount(1);
   await context.close();
 });
+
+test("organizer saves the caption glossary and it survives a reload", async ({ page }) => {
+  await signIn(page);
+  await createEvent(page, "glossary browser test");
+  const glossary = page.getByLabel(/한 줄에 하나씩/);
+  await expect(glossary).toHaveValue("");
+  const save = page.getByRole("button", { name: "용어집 저장" });
+  await expect(save).toBeDisabled();
+
+  await glossary.fill("Airflow\nAirflow = 에어플로우");
+  await save.click();
+  await expect(page.getByRole("alert")).toContainText("중복된 용어");
+
+  await glossary.fill("  Airflow  \n\nDAG=대그\n");
+  await save.click();
+  await expect(page.getByText("용어 2개를 저장했습니다.", { exact: false })).toBeVisible();
+  await expect(glossary).toHaveValue("Airflow\nDAG = 대그");
+  await expect(save).toBeDisabled();
+
+  await page.reload();
+  await expect(page.getByLabel(/한 줄에 하나씩/)).toHaveValue("Airflow\nDAG = 대그");
+});

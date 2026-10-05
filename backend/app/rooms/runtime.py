@@ -14,6 +14,7 @@ import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from collections.abc import Awaitable
 from typing import Callable
 
 import numpy as np
@@ -24,6 +25,7 @@ from app.media.live import LiveKitPublisher, MediaUnavailableError
 from app.rooms.drafts import DraftCaptioner
 from app.reliability import await_finalization, finalize_resources
 from app.rooms.service import RoomConflictError
+from app.translation.glossary import caption_glossary_instruction, glossary_vocabulary
 from app.translation.timed import (
     TRANSCRIBE_TIMEOUT_SECONDS, TRANSLATION_CONTEXT_UTTERANCES, TimedAudioError, prepare_segments, recovery_degraded, synthesize_audio,
 )
@@ -106,6 +108,8 @@ class MicrophoneInput:
     sequence: int = 0
     utterance: int = 0
     drafts: DraftCaptioner | None = None
+    # The event glossary as of the latest utterance: [{"term", "translation"}].
+    glossary: tuple[dict, ...] = ()
     # Recently captioned source text: context for translating the next utterance.
     recent_text: deque[str] = field(default_factory=lambda: deque(maxlen=TRANSLATION_CONTEXT_UTTERANCES))
     active: bool = True
@@ -116,8 +120,10 @@ class MicrophoneInput:
 
 class AudioRuntime:
     def __init__(self, rooms, provider, livekit_url: str | None, api_key: str | None, api_secret: str | None,
-                 *, drafts: bool = True):
+                 *, drafts: bool = True, glossary: Callable[[str], Awaitable[list[dict]]] | None = None):
         self.rooms = rooms
+        # Looks up a room's event glossary; read once per utterance so edits apply live.
+        self.glossary = glossary
         self.provider = provider
         self.livekit_url = livekit_url
         self.api_key = api_key
@@ -165,6 +171,7 @@ class AudioRuntime:
             source.resampler = rtc.AudioResampler(sample_rate, RATE, num_channels=1)
         self.inputs[room_id] = source
         self.health[room_id] = {"provider_state": "idle", "media_state": "idle", "error": None}
+        await self._refresh_glossary(source)
         source.drafts = self._open_drafts(source)
         source.task = asyncio.create_task(self._consume(source), name=f"parro-room-{room_id}")
         return source
@@ -173,7 +180,13 @@ class AudioRuntime:
         open_stream = getattr(self.provider, "open_draft_stream", None)
         if not self.drafts or open_stream is None:
             return None
-        translate = getattr(self.provider, "translate_draft", None) or self.provider.translate
+        provider_translate = getattr(self.provider, "translate_draft", None) or self.provider.translate
+
+        async def translate(text: str, language: str) -> str:
+            instruction = caption_glossary_instruction(source.glossary)
+            if instruction:
+                return await provider_translate(text, language, glossary=instruction)
+            return await provider_translate(text, language)
 
         async def publish(language: str, message: dict) -> None:
             if source.active and self.inputs.get(source.room_id) is source:
@@ -186,6 +199,14 @@ class AudioRuntime:
         except Exception as error:  # Drafts are optional; confirmed captions continue.
             log.warning("Draft captions unavailable (%s)", type(error).__name__)
             return None
+
+    async def _refresh_glossary(self, source: MicrophoneInput) -> None:
+        if self.glossary is None:
+            return
+        try:
+            source.glossary = tuple(await self.glossary(source.room_id))
+        except Exception as error:  # A failed lookup keeps the previous glossary.
+            log.warning("Glossary lookup failed (%s)", type(error).__name__)
 
     def _end_utterance(self, source: MicrophoneInput) -> int:
         utterance = source.utterance
@@ -321,9 +342,12 @@ class AudioRuntime:
 
         async def transcribe(chunk):
             await guard()
+            await self._refresh_glossary(source)
+            vocabulary = glossary_vocabulary(source.glossary)
             try:
                 return await asyncio.wait_for(
-                    self.provider.transcribe(chunk.pcm, RATE), timeout=TRANSCRIBE_TIMEOUT_SECONDS,
+                    self.provider.transcribe(chunk.pcm, RATE, **({"vocabulary": vocabulary} if vocabulary else {})),
+                    timeout=TRANSCRIBE_TIMEOUT_SECONDS,
                 )
             finally:
                 if self.inputs.get(source.room_id) is source:
@@ -381,7 +405,8 @@ class AudioRuntime:
                             # Captions go out as soon as text is ready; speech synthesis belongs to
                             # the optional audio branch below.
                             prepared = prepare_segments(chunk.pcm, spans, self.provider, source.sequence, RATE,
-                                                        synthesize=False, context=tuple(source.recent_text))
+                                                        synthesize=False, context=tuple(source.recent_text),
+                                                        glossary=caption_glossary_instruction(source.glossary))
                             segments = [segment async for segment in prepared]
                         except (TimedAudioError, TimeoutError) as error:
                             # One utterance's transcription/translation failing skips only

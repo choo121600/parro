@@ -18,6 +18,7 @@ from app.auth import (
     SetupRequiredError,
 )
 from app.events import repo
+from app.translation.glossary import MAX_GLOSSARY_ENTRIES, MAX_GLOSSARY_TERM_CHARS
 from app.qna.service import ActorScopeError, RateLimitError, RoomNotFoundError
 
 router = APIRouter(prefix="/api")
@@ -42,6 +43,15 @@ class RoomInput(Input):
 class CreateEvent(Input):
     name: str = Field(min_length=1, max_length=200)
     rooms: list[RoomInput] = Field(min_length=1, max_length=30)
+
+
+class GlossaryEntry(Input):
+    term: str = Field(min_length=1, max_length=MAX_GLOSSARY_TERM_CHARS)
+    translation: str = Field(default="", max_length=MAX_GLOSSARY_TERM_CHARS)
+
+
+class GlossaryInput(Input):
+    entries: list[GlossaryEntry] = Field(max_length=MAX_GLOSSARY_ENTRIES)
 
 
 class Join(Input):
@@ -191,6 +201,34 @@ async def event(event_id: str, request: Request) -> dict:
         if value is None:
             fail(404, "event_not_found", "The event does not exist.")
         return value
+
+
+@router.get("/events/{event_id}/glossary")
+async def event_glossary(event_id: str, request: Request) -> dict:
+    async with request.app.state.db_lock:
+        await _actor(request, ("admin",))
+        if await repo.get_event(request.app.state.db, event_id) is None:
+            fail(404, "event_not_found", "The event does not exist.")
+        return {"entries": await repo.get_glossary(request.app.state.db, event_id)}
+
+
+@router.post("/events/{event_id}/glossary")
+async def save_event_glossary(event_id: str, body: GlossaryInput, request: Request) -> dict:
+    """Live captions use the saved glossary from their next utterance on."""
+    entries, seen = [], set()
+    for entry in body.entries:
+        term, translation = entry.term.strip(), entry.translation.strip()
+        if not term:
+            fail(422, "invalid_glossary", "Glossary terms cannot be blank.")
+        if term.casefold() in seen:
+            fail(422, "duplicate_glossary_term", f"The term '{term}' is listed twice.")
+        seen.add(term.casefold())
+        entries.append({"term": term, "translation": translation})
+    async with request.app.state.db_lock:
+        await _actor(request, ("admin",), mutation=True)
+        if await repo.get_event(request.app.state.db, event_id) is None:
+            fail(404, "event_not_found", "The event does not exist.")
+        return {"entries": await repo.set_glossary(request.app.state.db, event_id, entries)}
 
 
 @router.get("/join/{token}")
