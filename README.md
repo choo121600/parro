@@ -14,7 +14,11 @@ stable when speakers change. The existing `airflow asia meetup` data is retained
 
 The primary audience output is live text captions: each listener sees the
 speech in their chosen language (original for same-language spans, translation
-otherwise), with an optional original-text view and a full-screen display mode.
+otherwise), with an optional original-text view and a full-screen display mode. While the
+speaker is talking, the open sentence appears as a faint draft (short-window
+`gpt-4o-mini-transcribe` plus a throttled draft translation) and is replaced by
+the confirmed caption when the utterance ends; `PARRO_DRAFT_CAPTIONS=0` turns
+drafts off. Captions never wait for speech synthesis or audio playout.
 The audio path includes browser PCM capture, explicit operator/delegated control,
 timed English/Korean interpretation and, optionally for listeners, two ordered
 LiveKit audio programs.

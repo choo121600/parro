@@ -12,6 +12,7 @@ import binascii
 import logging
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -20,15 +21,27 @@ from livekit import rtc
 
 from app.media.broadcast import BroadcastHub
 from app.media.live import LiveKitPublisher, MediaUnavailableError
+from app.rooms.drafts import DraftCaptioner
 from app.reliability import await_finalization, finalize_resources
 from app.rooms.service import RoomConflictError
-from app.translation.timed import TRANSCRIBE_TIMEOUT_SECONDS, prepare_segments, recovery_degraded
+from app.translation.timed import (
+    TRANSCRIBE_TIMEOUT_SECONDS, TimedAudioError, prepare_segments, recovery_degraded, synthesize_audio,
+)
 
 log = logging.getLogger(__name__)
 RATE = 24000
 MAX_CHUNK_SAMPLES = RATE * 8
 PRE_ROLL_SAMPLES = int(RATE * 0.25)
 SILENCE_SAMPLES = int(RATE * 0.45)
+# Segments of optional audio that may wait behind real-time playout per
+# language; beyond this, segment audio is skipped so captions never wait.
+PLAYOUT_BACKLOG_SEGMENTS = 4
+# Utterances transcribed concurrently. Captions are still emitted in speech
+# order; overlap keeps short consecutive utterances from building a backlog.
+TRANSCRIBE_CONCURRENCY = 3
+# A single utterance whose transcription fails is skipped with a gap; this many
+# consecutive failures mean the provider is unusable and stop interpretation.
+MAX_CONSECUTIVE_TRANSCRIPTION_FAILURES = 3
 
 
 @dataclass
@@ -36,6 +49,7 @@ class SpeechChunk:
     pcm: bytes
     source_start: int
     received_at: float
+    utterance: int = 0
 
 
 @dataclass(eq=False)
@@ -62,7 +76,7 @@ class MicrophoneInput:
     preparation_task: asyncio.Task | None = None
     playout_tasks: dict[str, asyncio.Task] = field(default_factory=dict)
     playout_queues: dict[str, asyncio.Queue] = field(default_factory=lambda: {
-        language: asyncio.Queue(maxsize=1) for language in ("en", "ko")
+        language: asyncio.Queue(maxsize=PLAYOUT_BACKLOG_SEGMENTS) for language in ("en", "ko")
     })
     outstanding_chunks: set[ChunkCompletion] = field(default_factory=set)
     playout_errors: dict[str, str] = field(default_factory=dict)
@@ -74,6 +88,8 @@ class MicrophoneInput:
     speech_start: int = 0
     silence_samples: int = 0
     sequence: int = 0
+    utterance: int = 0
+    drafts: DraftCaptioner | None = None
     active: bool = True
     opened_at: float = field(default_factory=time.monotonic)
     # Optional code-switch recoveries the provider abandoned (primary words kept).
@@ -81,12 +97,14 @@ class MicrophoneInput:
 
 
 class AudioRuntime:
-    def __init__(self, rooms, provider, livekit_url: str | None, api_key: str | None, api_secret: str | None):
+    def __init__(self, rooms, provider, livekit_url: str | None, api_key: str | None, api_secret: str | None,
+                 *, drafts: bool = True):
         self.rooms = rooms
         self.provider = provider
         self.livekit_url = livekit_url
         self.api_key = api_key
         self.api_secret = api_secret
+        self.drafts = drafts
         self.hub = BroadcastHub()
         self.inputs: dict[str, MicrophoneInput] = {}
         self.health: dict[str, dict] = {}
@@ -129,8 +147,34 @@ class AudioRuntime:
             source.resampler = rtc.AudioResampler(sample_rate, RATE, num_channels=1)
         self.inputs[room_id] = source
         self.health[room_id] = {"provider_state": "idle", "media_state": "idle", "error": None}
+        source.drafts = self._open_drafts(source)
         source.task = asyncio.create_task(self._consume(source), name=f"parro-room-{room_id}")
         return source
+
+    def _open_drafts(self, source: MicrophoneInput) -> DraftCaptioner | None:
+        open_stream = getattr(self.provider, "open_draft_stream", None)
+        if not self.drafts or open_stream is None:
+            return None
+        translate = getattr(self.provider, "translate_draft", None) or self.provider.translate
+
+        async def publish(language: str, message: dict) -> None:
+            if source.active and self.inputs.get(source.room_id) is source:
+                await self.hub.publish(source.room_id, language, {
+                    "room_id": source.room_id, "generation": source.generation, **message,
+                })
+
+        try:
+            return DraftCaptioner(open_stream(), translate, publish)
+        except Exception as error:  # Drafts are optional; confirmed captions continue.
+            log.warning("Draft captions unavailable (%s)", type(error).__name__)
+            return None
+
+    def _end_utterance(self, source: MicrophoneInput) -> int:
+        utterance = source.utterance
+        source.utterance += 1
+        if source.drafts:
+            source.drafts.commit()
+        return utterance
 
     async def feed(self, source: MicrophoneInput, message: dict) -> None:
         if not source.active or self.inputs.get(source.room_id) is not source:
@@ -163,6 +207,13 @@ class AudioRuntime:
         source.expected_sequence += 1
         source.expected_sample += count
         if not snapshot["running"]:
+            if source.buffer:
+                # The open utterance is discarded: retire its draft as well.
+                utterance = self._end_utterance(source)
+                if source.drafts:
+                    source.drafts.finalize(utterance)
+                await self._notify(source.room_id, {"type": "caption_draft_clear", "generation": source.generation,
+                                                    "utterance": utterance})
             source.buffer.clear()
             source.pre_roll.clear()
             source.silence_samples = 0
@@ -186,13 +237,18 @@ class AudioRuntime:
             source.speech_start = start - len(source.pre_roll) // 2
             source.buffer.extend(source.pre_roll)
             source.pre_roll.clear()
+            if source.drafts:
+                source.drafts.push(bytes(source.buffer) + pcm)  # Pre-roll plus the first voiced frame.
+        elif source.drafts:
+            source.drafts.push(pcm)
         source.buffer.extend(pcm)
         source.silence_samples = 0 if voiced else source.silence_samples + samples
         if source.silence_samples >= SILENCE_SAMPLES or len(source.buffer) >= MAX_CHUNK_SAMPLES * 2:
             # A frame may cross the bound: keep the remainder for the next
             # contiguous chunk rather than losing or duplicating any samples.
             chunk_bytes = min(len(source.buffer), MAX_CHUNK_SAMPLES * 2)
-            chunk = SpeechChunk(bytes(source.buffer[:chunk_bytes]), source.speech_start, time.monotonic())
+            chunk = SpeechChunk(bytes(source.buffer[:chunk_bytes]), source.speech_start, time.monotonic(),
+                                self._end_utterance(source))
             del source.buffer[:chunk_bytes]
             source.speech_start += chunk_bytes // 2
             source.silence_samples = 0
@@ -221,6 +277,13 @@ class AudioRuntime:
             await self.hub.publish(source.room_id, language, message)
             await guard()
 
+        async def settle_draft(chunk):
+            if source.drafts:
+                source.drafts.finalize(chunk.utterance)
+                for language in ("en", "ko"):
+                    await emit(language, {"type": "caption_draft_clear", "room_id": source.room_id,
+                                          "generation": source.generation, "utterance": chunk.utterance})
+
         async def update_media_state():
             await guard()
             if source.playout_errors:
@@ -234,73 +297,150 @@ class AudioRuntime:
             else:
                 self.health[source.room_id].update(media_state="ready", error=None)
 
+        async def transcribe(chunk):
+            await guard()
+            try:
+                return await asyncio.wait_for(
+                    self.provider.transcribe(chunk.pcm, RATE), timeout=TRANSCRIBE_TIMEOUT_SECONDS,
+                )
+            finally:
+                if self.inputs.get(source.room_id) is source:
+                    self.health[source.room_id]["recovery_degraded"] = source.recovery_degraded[0]
+
         async def prepare():
-            recovery_degraded.set(source.recovery_degraded)  # this task's context only
-            while source.active:
-                chunk = await source.queue.get()
+            recovery_degraded.set(source.recovery_degraded)  # copied into each transcription task
+            inflight = deque()
+            failures = 0
+
+            def start(chunk):
                 completion = ChunkCompletion()
                 source.outstanding_chunks.add(completion)
-                prepared = None
-                try:
-                    await guard()
-                    self.health[source.room_id]["provider_state"] = "processing"
+                inflight.append((chunk, completion, asyncio.create_task(
+                    transcribe(chunk), name=f"parro-stt-{source.room_id}",
+                )))
+
+            async def await_head():
+                # Keep starting newly committed utterances while the oldest one
+                # is still being transcribed.
+                head = inflight[0][2]
+                while not head.done():
+                    if len(inflight) >= TRANSCRIBE_CONCURRENCY:
+                        await asyncio.wait([head])
+                        break
+                    getter = asyncio.ensure_future(source.queue.get())
                     try:
-                        spans = await asyncio.wait_for(
-                            self.provider.transcribe(chunk.pcm, RATE), timeout=TRANSCRIBE_TIMEOUT_SECONDS,
-                        )
+                        await asyncio.wait([head, getter], return_when=asyncio.FIRST_COMPLETED)
                     finally:
-                        if self.inputs.get(source.room_id) is source:
-                            self.health[source.room_id]["recovery_degraded"] = source.recovery_degraded[0]
-                    await guard()
-                    if not spans:
-                        self.health[source.room_id]["provider_state"] = "ready"
-                        continue
-                    prepared = prepare_segments(chunk.pcm, spans, self.provider, source.sequence, RATE)
-                    async for segment in prepared:
-                        await guard()
-                        source.sequence = segment.sequence + 1
-                        for language in ("en", "ko"):
-                            await emit(language, {
-                                "type": "caption", "room_id": source.room_id,
-                                "generation": source.generation, "sequence": segment.sequence,
-                                "text": segment.texts[language], "source_language": segment.span.language,
-                                "original_text": segment.texts[segment.span.language],
-                                "source_start": chunk.source_start + segment.span.start_sample,
-                                "source_end": chunk.source_start + segment.span.end_sample,
-                                "confirmed": True,
-                            })
-                        completion.pending += 2
-                        await update_media_state()
-                        for language in ("en", "ko"):
-                            queue = source.playout_queues[language]
-                            gap = queue.full() and source.playout_errors.get(language) == "media_unavailable"
-                            if gap:
-                                retry = source.playout_publish_tasks.get(language)
-                                if retry:
-                                    retry.cancel()
-                            await queue.put((segment, chunk, completion, gap))
+                        if not getter.done():
+                            getter.cancel()
+                            await asyncio.gather(getter, return_exceptions=True)
+                    if getter.done() and not getter.cancelled():
+                        start(getter.result())
+                return head.result()
+
+            try:
+                while source.active:
+                    if not inflight:
+                        start(await source.queue.get())
+                    while len(inflight) < TRANSCRIBE_CONCURRENCY and not source.queue.empty():
+                        start(source.queue.get_nowait())
+                    chunk, completion, _ = inflight[0]
+                    prepared = None
+                    try:
+                        self.health[source.room_id]["provider_state"] = "processing"
+                        try:
+                            spans = await await_head()
+                        except (TimedAudioError, TimeoutError) as error:
+                            failures += 1
+                            if failures >= MAX_CONSECUTIVE_TRANSCRIPTION_FAILURES:
+                                raise
+                            log.warning("Utterance transcription skipped (%s)", getattr(error, "code", type(error).__name__))
                             await guard()
-                    await guard()
-                    self.health[source.room_id]["provider_state"] = "ready"
-                finally:
-                    try:
-                        if prepared is not None:
-                            await prepared.aclose()
+                            for language in ("en", "ko"):
+                                await emit(language, {"type": "gap", "room_id": source.room_id,
+                                                      "generation": source.generation, "utterance": chunk.utterance,
+                                                      "reason": "transcription_unavailable"})
+                            await settle_draft(chunk)
+                            continue
+                        failures = 0
+                        await guard()
+                        if not spans:
+                            self.health[source.room_id]["provider_state"] = "ready"
+                            await settle_draft(chunk)
+                            continue
+                        # Captions go out as soon as text is ready; speech synthesis belongs to
+                        # the optional audio branch below.
+                        prepared = prepare_segments(chunk.pcm, spans, self.provider, source.sequence, RATE, synthesize=False)
+                        async for segment in prepared:
+                            await guard()
+                            if source.drafts:
+                                source.drafts.finalize(chunk.utterance)  # No draft may follow a confirmed caption.
+                            source.sequence = segment.sequence + 1
+                            for language in ("en", "ko"):
+                                await emit(language, {
+                                    "type": "caption", "room_id": source.room_id,
+                                    "generation": source.generation, "sequence": segment.sequence,
+                                    "text": segment.texts[language], "source_language": segment.span.language,
+                                    "original_text": segment.texts[segment.span.language],
+                                    "source_start": chunk.source_start + segment.span.start_sample,
+                                    "source_end": chunk.source_start + segment.span.end_sample,
+                                    "utterance": chunk.utterance, "confirmed": True,
+                                })
+                            # Captions are the primary output: audio playout runs in real
+                            # time and must never hold back the next transcription. When a
+                            # language's audio is still busy, that segment's audio is
+                            # skipped (audio-only gap) instead of queueing unbounded speech.
+                            for language in ("en", "ko"):
+                                queue = source.playout_queues[language]
+                                if queue.full():
+                                    reason = "audio_behind"
+                                    if source.playout_errors.get(language) == "media_unavailable":
+                                        reason = "media_unavailable"
+                                        retry = source.playout_publish_tasks.get(language)
+                                        if retry:
+                                            retry.cancel()
+                                    await emit(language, {"type": "gap", "sequence": segment.sequence,
+                                                          "generation": source.generation, "reason": reason})
+                                    continue
+                                completion.pending += 1
+                                speech = None
+                                if language != segment.span.language:
+                                    speech = asyncio.create_task(
+                                        synthesize_audio(self.provider, segment.texts[language], language),
+                                        name=f"parro-tts-{source.room_id}-{language}",
+                                    )
+                                queue.put_nowait((segment, chunk, completion, speech))
+                            await update_media_state()
+                        await settle_draft(chunk)
+                        await guard()
+                        self.health[source.room_id]["provider_state"] = "ready"
                     finally:
-                        completion.prepared = True
-                        acknowledge(completion)
+                        inflight.popleft()
+                        try:
+                            if prepared is not None:
+                                await prepared.aclose()
+                        finally:
+                            completion.prepared = True
+                            acknowledge(completion)
+            finally:
+                for _, _, task in inflight:
+                    task.cancel()
+                await asyncio.gather(*(task for _, _, task in inflight), return_exceptions=True)
 
         async def play(language):
             queue = source.playout_queues[language]
             while source.active:
-                segment, chunk, completion, forced_gap = await queue.get()
+                segment, chunk, completion, speech = await queue.get()
                 source.active_playout_languages.add(language)
                 try:
                     await update_media_state()
                     pcm = segment.audio.get(language)
                     reason = None
-                    if forced_gap or (queue.full() and source.playout_errors.get(language) == "media_unavailable"):
+                    if queue.full() and source.playout_errors.get(language) == "media_unavailable":
                         reason = "media_unavailable"
+                    elif speech is not None and (pcm := (await speech)[0]) is None:
+                        await guard()
+                        reason = "speech_synthesis_unavailable"
                     elif pcm is None:
                         reason = "speech_synthesis_unavailable"
                     else:
@@ -335,6 +475,9 @@ class AudioRuntime:
                     else:
                         source.playout_errors.pop(language, None)
                 finally:
+                    if speech is not None and not speech.done():
+                        speech.cancel()
+                        await asyncio.gather(speech, return_exceptions=True)
                     publish = source.playout_publish_tasks.pop(language, None)
                     if publish:
                         publish.cancel()
@@ -397,7 +540,10 @@ class AudioRuntime:
             async def drain():
                 for queue in source.playout_queues.values():
                     while not queue.empty():
-                        queue.get_nowait()
+                        speech = queue.get_nowait()[3]
+                        if speech is not None:
+                            speech.cancel()
+                            await asyncio.gather(speech, return_exceptions=True)
                         queue.task_done()
                 for completion in list(source.outstanding_chunks):
                     source.outstanding_chunks.remove(completion)
@@ -460,10 +606,14 @@ class AudioRuntime:
                 if source.socket_close_task:
                     await await_finalization(source.socket_close_task)
 
+            async def close_drafts():
+                if source.drafts:
+                    await source.drafts.close()
+
             source.close_task = asyncio.create_task(finalize_resources([
                 ("media reset", reset_media), ("source task", stop_source),
                 ("input PCM", drain_input), ("microphone socket", close_socket_owned),
-                ("media publisher", source.publisher.close),
+                ("draft captions", close_drafts), ("media publisher", source.publisher.close),
             ]))
 
         async def finish():

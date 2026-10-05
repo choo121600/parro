@@ -151,11 +151,27 @@ def _tts_error_code(exc: Exception) -> str:
     return "tts_failed"
 
 
+async def synthesize_audio(
+    provider: SegmentProvider, text: str, language: str,
+) -> tuple[bytes | None, str | None]:
+    """Optional speech for a caption: (PCM, None) or (None, error code)."""
+    try:
+        audio = await asyncio.wait_for(provider.synthesize(text, language), timeout=TTS_TIMEOUT_SECONDS)
+    except Exception as exc:
+        return None, _tts_error_code(exc)
+    if not isinstance(audio, bytes) or not audio or len(audio) % 2:
+        return None, "tts_invalid_audio"
+    if len(audio) > _MAX_TTS_BYTES:
+        return None, "tts_output_too_long"
+    return audio, None
+
+
 async def _prepare_one(
     pcm: bytes,
     span: TimedSpan,
     provider: SegmentProvider,
     sequence: int,
+    synthesize: bool = True,
 ) -> PreparedSegment:
     source_bytes = pcm[
         span.start_sample * SAMPLE_WIDTH_BYTES : span.end_sample * SAMPLE_WIDTH_BYTES
@@ -180,23 +196,10 @@ async def _prepare_one(
     texts = {span.language: span.text, target_language: translated_text}
     audio: dict[str, bytes | None] = {span.language: source_bytes}
     audio_errors: dict[str, str] = {}
-    try:
-        translated_audio = await asyncio.wait_for(
-            provider.synthesize(translated_text, target_language),
-            timeout=TTS_TIMEOUT_SECONDS,
-        )
-    except Exception as exc:
-        audio[target_language] = None
-        audio_errors[target_language] = _tts_error_code(exc)
-    else:
-        if not isinstance(translated_audio, bytes) or not translated_audio or len(translated_audio) % 2:
-            audio[target_language] = None
-            audio_errors[target_language] = "tts_invalid_audio"
-        elif len(translated_audio) > _MAX_TTS_BYTES:
-            audio[target_language] = None
-            audio_errors[target_language] = "tts_output_too_long"
-        else:
-            audio[target_language] = translated_audio
+    if synthesize:
+        audio[target_language], error = await synthesize_audio(provider, translated_text, target_language)
+        if error:
+            audio_errors[target_language] = error
 
     return PreparedSegment(
         sequence=sequence,
@@ -213,8 +216,12 @@ async def prepare_segments(
     provider: SegmentProvider,
     first_sequence: int = 0,
     sample_rate: int = SAMPLE_RATE,
+    synthesize: bool = True,
 ) -> AsyncIterator[PreparedSegment]:
     """Prepare original/translated audio and yield in source speech order.
+
+    With ``synthesize=False`` translated speech is left to the caller (absent
+    from ``audio``) so captions are not held back by speech synthesis.
 
     At most four segments are prepared concurrently. Completion order never
     changes sequence or emission order; closing the generator cancels queued work.
@@ -228,7 +235,7 @@ async def prepare_segments(
     try:
         for span in spans:
             pending[next_index] = asyncio.create_task(
-                _prepare_one(pcm, span, provider, first_sequence + next_index)
+                _prepare_one(pcm, span, provider, first_sequence + next_index, synthesize)
             )
             next_index += 1
             if len(pending) >= _MAX_PREPARED_IN_FLIGHT:

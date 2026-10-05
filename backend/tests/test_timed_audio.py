@@ -905,3 +905,10 @@ async def test_prepare_segments_rejects_oversized_individual_input_span():
     with pytest.raises(TimedAudioError) as error:
         await anext(generator)
     assert error.value.code == "invalid_span"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_returns_no_spans_for_an_utterance_without_words(monkeypatch):
+    interpreter, client = _interpreter(monkeypatch, [], _labels())
+    assert await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE) == []
+    assert not client.chat.completions.calls  # No labelling call for an empty utterance.

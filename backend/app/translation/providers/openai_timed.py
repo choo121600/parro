@@ -38,6 +38,7 @@ from openai import AsyncOpenAI
 
 from app.reliability import await_finalization, finalize_resources
 from app.translation.providers.openai_text import OpenAITextTranslator
+from app.translation.draft_stream import WindowedDraftStream
 from app.translation.timed import (
     MAX_INPUT_SECONDS,
     MAX_TTS_SECONDS,
@@ -53,6 +54,9 @@ from app.translation.timed import (
 )
 
 _STT_MODEL = "whisper-1"
+# Draft captions of the open utterance (best effort; confirmed text stays whisper-1).
+_DRAFT_STT_MODEL = "gpt-4o-mini-transcribe"
+_DRAFT_STT_TIMEOUT_SECONDS = 5.0
 _LABEL_MODEL = "gpt-4o-mini"
 _TTS_MODEL = "gpt-4o-mini-tts"
 _TRANSCRIPTION_TIMEOUT_SECONDS = 30
@@ -411,7 +415,10 @@ class OpenAITimedInterpreter:
         response = await self._request_transcription(
             pcm, granularities=["word"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS,
         )
-        words = _read_native_words(response, duration)
+        # Breath or noise committed as an utterance yields no words: no caption.
+        words = _read_native_words(response, duration, allow_empty=True)
+        if not words:
+            return []
         levels = _frame_rms(pcm)
         peak = max(levels)
         speech_rms = max(_SPEECH_RMS_FLOOR, peak * _SPEECH_PEAK_RATIO)
@@ -581,6 +588,25 @@ class OpenAITimedInterpreter:
         if not isinstance(translated, str) or not translated.strip():
             raise TimedAudioError("translation_empty")
         return translated.strip()
+
+    def open_draft_stream(self) -> WindowedDraftStream:
+        return WindowedDraftStream(self._transcribe_draft_window)
+
+    async def _transcribe_draft_window(self, pcm: bytes, prompt: str) -> str:
+        response = await asyncio.wait_for(
+            self._client.audio.transcriptions.create(
+                model=_DRAFT_STT_MODEL,
+                file=("audio.wav", _pcm_to_wav(pcm, SAMPLE_RATE), "audio/wav"),
+                response_format="text",
+                **({"prompt": prompt} if prompt else {}),
+            ),
+            timeout=_DRAFT_STT_TIMEOUT_SECONDS,
+        )
+        text = response if isinstance(response, str) else _field(response, "text")
+        return text if isinstance(text, str) else ""
+
+    async def translate_draft(self, text: str, language: str) -> str:
+        return await self._translator.translate_partial(text, language)
 
     async def synthesize(self, text: str, language: str) -> bytes:
         if language not in ("en", "ko"):

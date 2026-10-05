@@ -370,28 +370,25 @@ async def test_media_only_failure_preserves_captions_and_source(monkeypatch):
 
 
 class EventQueue(asyncio.Queue):
-    def __init__(self):
-        super().__init__(maxsize=1)
-        self.backpressured = asyncio.Event()
+    def __init__(self, maxsize=1):
+        super().__init__(maxsize=maxsize)
+        self.saturated = asyncio.Event()
 
-    async def put(self, item):
+    def put_nowait(self, item):
+        super().put_nowait(item)
         if self.full():
-            self.backpressured.set()
-        await super().put(item)
+            self.saturated.set()
 
 
-async def scheduling_runtime(monkeypatch):
+async def scheduling_runtime(monkeypatch, playout_slots=1):
     runtime, source, provider, rooms = await open_runtime(monkeypatch)
     started = {language: asyncio.Event() for language in ("en", "ko")}
     release = {language: asyncio.Event() for language in ("en", "ko")}
     finished = {language: asyncio.Event() for language in ("en", "ko")}
     calls = []
-    second_stt = asyncio.Event()
 
     async def transcribe(pcm, rate):
         calls.append(pcm)
-        if len(calls) == 2:
-            second_stt.set()
         return [TimedSpan(0, len(pcm) // 2, "en", str(len(calls)))]
 
     async def publish(language, pcm, guard):
@@ -405,8 +402,8 @@ async def scheduling_runtime(monkeypatch):
 
     provider.transcribe = transcribe
     source.publisher.publish = publish
-    source.playout_queues = {language: EventQueue() for language in ("en", "ko")}
-    return runtime, source, rooms, started, release, finished, calls, second_stt
+    source.playout_queues = {language: EventQueue(playout_slots) for language in ("en", "ko")}
+    return runtime, source, rooms, started, release, finished, calls
 
 
 def enqueue_chunks(source, count=3):
@@ -414,53 +411,73 @@ def enqueue_chunks(source, count=3):
         source.queue.put_nowait(SpeechChunk(bytes([index + 1, 0]) * 4, index * 4, 0))
 
 
+def drain(subscription):
+    rows = []
+    while not subscription.queue.empty():
+        rows.append(subscription.queue.get_nowait())
+    return rows
+
+
+def test_default_playout_backlog_is_bounded():
+    from app.rooms.runtime import PLAYOUT_BACKLOG_SEGMENTS, MicrophoneInput
+
+    queues = MicrophoneInput.__dataclass_fields__["playout_queues"].default_factory()
+    assert {language: queue.maxsize for language, queue in queues.items()} == {
+        "en": PLAYOUT_BACKLOG_SEGMENTS, "ko": PLAYOUT_BACKLOG_SEGMENTS,
+    }
+
+
 @pytest.mark.asyncio
-async def test_preparation_overlaps_playout_with_bounded_fifo_and_join(monkeypatch):
-    runtime, source, _, started, release, finished, calls, second_stt = await scheduling_runtime(monkeypatch)
+async def test_captions_never_wait_for_busy_audio_playout(monkeypatch):
+    runtime, source, _, started, release, finished, calls = await scheduling_runtime(monkeypatch)
     english = runtime.hub.subscribe("room", "en")
     korean = runtime.hub.subscribe("room", "ko")
     try:
-        enqueue_chunks(source)
+        enqueue_chunks(source, 3)
         await asyncio.wait_for(started["en"].wait(), 2)
         await asyncio.wait_for(started["ko"].wait(), 2)
-        await asyncio.wait_for(second_stt.wait(), 2)
-        await asyncio.wait_for(source.playout_queues["en"].backpressured.wait(), 2)
-        assert len(calls) >= 2  # Next STT started before either real-time output finished.
+        for _ in range(100):
+            if source.queue.empty():
+                break
+            await asyncio.sleep(0.01)
+        for index in (3, 4):  # The bounded input queue keeps draining while audio is blocked.
+            source.queue.put_nowait(SpeechChunk(bytes([index + 1, 0]) * 4, index * 4, 0))
+        # Playout of the first segment is blocked, yet every chunk is transcribed
+        # and captioned: audio cannot backpressure the caption pipeline.
+        await asyncio.wait_for(source.playout_queues["en"].saturated.wait(), 2)
+        for _ in range(100):
+            if len(calls) == 5 and source.queue.empty():
+                break
+            await asyncio.sleep(0.01)
+        assert len(calls) == 5 and source.queue.empty()
         assert not finished["en"].is_set() and not finished["ko"].is_set()
         for subscription in (english, korean):
-            early_captions = [row["sequence"] for row in subscription.queue._queue if row["type"] == "caption"]
-            assert early_captions == [0, 1, 2]  # Both captions precede either blocked put/playout.
-        assert all(queue.maxsize == 1 for queue in source.playout_queues.values())
-        assert source.playout_queues["en"].qsize() == 1
-        assert len(source.playout_tasks) == 2
-        source.queue.put_nowait(SpeechChunk(b"\x04\0" * 4, 12, 0))
-        assert source.queue.qsize() == 1  # Producer is backpressured, not spawning more work.
-        assert len(calls) == 3
+            rows = drain(subscription)
+            assert [row["sequence"] for row in rows if row["type"] == "caption"] == [0, 1, 2, 3, 4]
+            gaps = [row for row in rows if row["type"] == "gap"]
+            # Slot 0 is playing, slot 1 is queued; later audio is skipped quietly.
+            assert [row["sequence"] for row in gaps] == [2, 3, 4]
+            assert {row["reason"] for row in gaps} == {"audio_behind"}
         joining = asyncio.create_task(source.queue.join())
         release["ko"].set()
         await asyncio.wait_for(finished["ko"].wait(), 2)
         assert not joining.done()  # The English branch still owns unfinished chunks.
         release["en"].set()
         await asyncio.wait_for(joining, 2)
-        assert len(calls) == 4
-        for subscription in (english, korean):
-            rows = []
-            while not subscription.queue.empty():
-                rows.append(subscription.queue.get_nowait())
-            assert [row["sequence"] for row in rows if row["type"] == "caption"] == [0, 1, 2, 3]
-            assert [row["sequence"] for row in rows if row["type"] == "timeline"] == [0, 1, 2, 3]
-        assert [pcm for language, pcm in source.publisher.published if language == "en"] == calls
+        assert [pcm for language, pcm in source.publisher.published if language == "en"] == calls[:2]
         assert not source.outstanding_chunks
+        assert runtime.status("room")["media_state"] == "ready"
+        assert source.active
     finally:
         await runtime.close()
 
 
 @pytest.mark.asyncio
 async def test_close_drains_blocked_playout_and_all_chunk_acknowledgements(monkeypatch):
-    runtime, source, _, started, _, _, _, _ = await scheduling_runtime(monkeypatch)
+    runtime, source, _, started, _, _, _ = await scheduling_runtime(monkeypatch)
     enqueue_chunks(source)
     await asyncio.wait_for(started["en"].wait(), 2)
-    await asyncio.wait_for(source.playout_queues["en"].backpressured.wait(), 2)
+    await asyncio.wait_for(source.playout_queues["en"].saturated.wait(), 2)
     await runtime.close_input(source)
     await asyncio.wait_for(source.queue.join(), 2)
     await asyncio.gather(*(queue.join() for queue in source.playout_queues.values()))
@@ -473,7 +490,7 @@ async def test_close_drains_blocked_playout_and_all_chunk_acknowledgements(monke
 
 @pytest.mark.asyncio
 async def test_revoked_playout_cancels_pending_outputs_without_touching_replacement(monkeypatch):
-    runtime, source, rooms, started, release, _, _, _ = await scheduling_runtime(monkeypatch)
+    runtime, source, rooms, started, release, _, _ = await scheduling_runtime(monkeypatch)
     rows = runtime.hub.subscribe("room", "en")
     try:
         enqueue_chunks(source)
@@ -501,7 +518,7 @@ async def test_revoked_playout_cancels_pending_outputs_without_touching_replacem
 
 @pytest.mark.asyncio
 async def test_provider_fatal_cancels_blocked_media_and_drains_input(monkeypatch):
-    runtime, source, rooms, started, _, _, _, _ = await scheduling_runtime(monkeypatch)
+    runtime, source, rooms, started, _, _, _ = await scheduling_runtime(monkeypatch)
     calls = 0
 
     async def transcribe(pcm, rate):
@@ -590,6 +607,7 @@ async def test_sustained_media_outage_gaps_full_pending_slot_and_recovers(monkey
 
     provider.transcribe = transcribe
     source.publisher.publish = publish
+    source.playout_queues = {language: asyncio.Queue(maxsize=1) for language in ("en", "ko")}
     try:
         enqueue_chunks(source, 1)
         await asyncio.wait_for(source.queue.join(), 2)  # Establish known media-only failure.
@@ -608,7 +626,9 @@ async def test_sustained_media_outage_gaps_full_pending_slot_and_recovers(monkey
         while not korean.queue.empty():
             rows.append(korean.queue.get_nowait())
         assert [row["sequence"] for row in rows if row["type"] == "caption"] == list(range(6))
-        assert [row["sequence"] for row in rows if row["type"] == "gap"] == list(range(5))
+        gaps = [row for row in rows if row["type"] == "gap"]
+        assert sorted(row["sequence"] for row in gaps) == list(range(5))
+        assert {row["reason"] for row in gaps} == {"media_unavailable"}
         assert [row["sequence"] for row in rows if row["type"] == "timeline"] == [5]
         assert not source.playout_publish_tasks and not source.outstanding_chunks
         assert runtime.status("room")["media_state"] == "ready"
@@ -618,7 +638,7 @@ async def test_sustained_media_outage_gaps_full_pending_slot_and_recovers(monkey
 
 @pytest.mark.asyncio
 async def test_media_readiness_waits_for_both_language_branches(monkeypatch):
-    runtime, source, _, started, release, _, _, _ = await scheduling_runtime(monkeypatch)
+    runtime, source, _, started, release, _, _ = await scheduling_runtime(monkeypatch)
     try:
         enqueue_chunks(source, 1)
         await asyncio.wait_for(started["en"].wait(), 2)
@@ -638,7 +658,7 @@ async def test_media_readiness_waits_for_both_language_branches(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_provider_processing_covers_translation_and_synthesis(monkeypatch):
+async def test_provider_processing_covers_translation_and_synthesis_is_audio_only(monkeypatch):
     runtime, source, provider, _ = await open_runtime(monkeypatch)
     translating = asyncio.Event()
     translated = asyncio.Event()
@@ -667,7 +687,14 @@ async def test_provider_processing_covers_translation_and_synthesis(monkeypatch)
         assert runtime.status("room")["provider_state"] == "processing"
         translated.set()
         await asyncio.wait_for(synthesizing.wait(), 2)
-        assert runtime.status("room")["provider_state"] == "processing"
+        # Speech synthesis belongs to the optional audio branch: the caption
+        # pipeline is already done and ready for the next chunk.
+        for _ in range(50):
+            if runtime.status("room")["provider_state"] == "ready":
+                break
+            await asyncio.sleep(0)
+        assert runtime.status("room")["provider_state"] == "ready"
+        assert runtime.status("room")["media_state"] == "publishing"
         synthesized.set()
         await asyncio.wait_for(source.queue.join(), 2)
         assert runtime.status("room")["provider_state"] == "ready"
@@ -729,3 +756,103 @@ async def test_runtime_bounds_transcription_by_the_shared_budget(monkeypatch):
         assert timeouts == [TRANSCRIBE_TIMEOUT_SECONDS]
     finally:
         await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_captions_do_not_wait_for_speech_synthesis(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    korean = runtime.hub.subscribe("room", "ko")
+    synthesizing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def synthesize(text, language):
+        synthesizing.set()
+        await release.wait()
+        return b"\x01\0" * 4
+
+    provider.synthesize = synthesize
+    try:
+        enqueue_chunks(source, 1)
+        await asyncio.wait_for(synthesizing.wait(), 2)
+        rows = []
+        while not korean.queue.empty():
+            rows.append(korean.queue.get_nowait())
+        assert [row["text"] for row in rows if row["type"] == "caption"] == ["ko: hello", "안녕"]
+        release.set()
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert len([1 for language, _ in source.publisher.published if language == "ko"]) == 2
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_consecutive_utterances_are_transcribed_concurrently_but_captioned_in_order(monkeypatch):
+    from app.rooms.runtime import TRANSCRIBE_CONCURRENCY
+
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    english = runtime.hub.subscribe("room", "en")
+    gates = [asyncio.Event() for _ in range(4)]
+    started = []
+
+    async def transcribe(pcm, rate):
+        index = pcm[0] - 1
+        started.append(index)
+        await gates[index].wait()
+        return [TimedSpan(0, len(pcm) // 2, "en", f"utterance {index}")]
+
+    provider.transcribe = transcribe
+    try:
+        enqueue_chunks(source, 3)
+        for _ in range(100):
+            if len(started) == TRANSCRIBE_CONCURRENCY:
+                break
+            await asyncio.sleep(0)
+        assert started == [0, 1, 2]
+        source.queue.put_nowait(SpeechChunk(b"\x04\0" * 4, 12, 0))
+        await asyncio.sleep(0.01)
+        assert started == [0, 1, 2]  # Bounded: the fourth waits for a free slot.
+        gates[2].set()
+        gates[1].set()
+        await asyncio.sleep(0.01)
+        assert not [row for row in english.queue._queue if row["type"] == "caption"]  # Head still pending.
+        gates[0].set()
+        gates[3].set()
+        await asyncio.wait_for(source.queue.join(), 2)
+        rows = [english.queue.get_nowait() for _ in range(english.queue.qsize())]
+        assert [row["text"] for row in rows if row["type"] == "caption"] == [f"utterance {i}" for i in range(4)]
+        assert [row["sequence"] for row in rows if row["type"] == "caption"] == [0, 1, 2, 3]
+        assert not source.outstanding_chunks
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_utterance_transcription_is_skipped_until_failures_repeat(monkeypatch):
+    from app.translation.timed import TimedAudioError
+
+    runtime, source, provider, rooms = await open_runtime(monkeypatch)
+    korean = runtime.hub.subscribe("room", "ko")
+    outcomes = ["fail", "ok", "fail", "fail", "fail"]
+
+    async def transcribe(pcm, rate):
+        if outcomes.pop(0) == "fail":
+            raise TimedAudioError("invalid_words")
+        return [TimedSpan(0, len(pcm) // 2, "en", "kept")]
+
+    provider.transcribe = transcribe
+    try:
+        enqueue_chunks(source, 2)
+        await asyncio.wait_for(source.queue.join(), 2)
+        rows = [korean.queue.get_nowait() for _ in range(korean.queue.qsize())]
+        assert [(row["type"], row.get("reason")) for row in rows if row["type"] in ("gap", "caption")] == [
+            ("gap", "transcription_unavailable"), ("caption", None),
+        ]
+        assert rooms.running and source.active
+        enqueue_chunks(source, 3)
+        with pytest.raises(BaseExceptionGroup):
+            await asyncio.wait_for(source.task, 2)
+        assert not rooms.running
+        assert runtime.status("room")["error"] == "interpretation_failed"
+    finally:
+        with pytest.raises(BaseExceptionGroup):
+            await runtime.close()

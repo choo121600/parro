@@ -6,8 +6,19 @@ interface Props { roomId: string; role: Role; session: SessionInfo; language?: L
 type MicHandle = Awaited<ReturnType<typeof startMicrophone>>;
 type ListenerHandle = Awaited<ReturnType<typeof startListening>>;
 interface Caption { sequence: number; text: string; original: string; sourceLanguage: Language }
+// Utterances not yet confirmed (newest may still be spoken): shown faintly until replaced.
+interface DraftCaption { utterance: number; text: string | null; original: string }
 
 const LANGUAGE_LABEL: Record<Language, string> = { ko: "한국어", en: "English" };
+// Optional audio may skip a segment; captions are unaffected, so these stay quiet.
+// One skipped utterance is transient; repeated transcription failure arrives as an error.
+const QUIET_GAPS = new Set(["audio_behind", "media_unavailable", "speech_synthesis_unavailable", "transcription_unavailable"]);
+
+function interpretationNotice(code: string): string {
+  if (code === "audio_backlog_limit") return "자막 처리가 발화 속도를 따라가지 못해 마이크가 끊겼습니다. 발표자 화면에서 마이크를 다시 연결하세요. / Captioning fell behind and the microphone was disconnected; reconnect it on the speaker page.";
+  if (code === "interpretation_failed") return "통역 처리에 실패했습니다. 주최자가 통역을 다시 시작해야 합니다. / Interpretation failed; the organizer must restart it.";
+  return `통역 상태 / Interpretation: ${code}. 자막을 유지하며 복구를 확인합니다.`;
+}
 
 export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   const [state, setState] = useState<RoomState | null>(null);
@@ -17,6 +28,7 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   const [micStatus, setMicStatus] = useState("stopped");
   const [playbackStatus, setPlaybackStatus] = useState("stopped");
   const [captions, setCaptions] = useState<Caption[]>([]);
+  const [drafts, setDrafts] = useState<DraftCaption[]>([]);
   const [captionLanguage, setCaptionLanguage] = useState<Language>(language);
   const [showOriginal, setShowOriginal] = useState(false);
   const captionPanel = useRef<HTMLDivElement | null>(null);
@@ -29,7 +41,7 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   const generation = useRef<number | null>(null);
 
   function update(value: RoomState) {
-    if (stateRef.current && stateRef.current.source_generation !== value.source_generation) setCaptions([]);
+    if (stateRef.current && stateRef.current.source_generation !== value.source_generation) { setCaptions([]); setDrafts([]); }
     stateRef.current = value;
     setState(value);
   }
@@ -57,11 +69,18 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
     const life = lifetime.current;
     const controller = new AbortController();
     setCaptions([]);
+    setDrafts([]);
     let socket: WebSocket | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let retries = 0;
     let lastSequence = -1;
     let lastGeneration = -1;
+    let settledUtterance = -1;
+    const settle = (utterance: unknown) => {
+      if (typeof utterance !== "number" || utterance <= settledUtterance) return;
+      settledUtterance = utterance;
+      setDrafts((old) => old.filter((item) => item.utterance > utterance));
+    };
     const connect = () => {
       if (controller.signal.aborted) return;
       const url = new URL(`/api/rooms/${encodeURIComponent(roomId)}/stream`, location.origin);
@@ -76,7 +95,8 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
           const message = JSON.parse(event.data);
           if (message.type === "state") update(message.snapshot as RoomState);
           if (message.type === "caption" && message.generation === stateRef.current?.source_generation) {
-            if (message.generation !== lastGeneration) { lastGeneration = message.generation; lastSequence = -1; }
+            if (message.generation !== lastGeneration) { lastGeneration = message.generation; lastSequence = -1; settledUtterance = -1; }
+            settle(message.utterance);
             if (typeof message.text === "string" && message.sequence > lastSequence) {
               lastSequence = message.sequence;
               const caption: Caption = {
@@ -88,8 +108,22 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
               setCaptions((old) => [...old.slice(-49), caption]);
             }
           }
-          if (message.type === "reset") setCaptions([]);
-          if (message.type === "gap" || message.type === "error") setError(`통역 상태 / Interpretation: ${message.reason ?? message.code}. 자막을 유지하며 복구를 확인합니다.`);
+          if ((message.type === "caption_draft" || message.type === "caption_draft_clear")
+              && message.generation === stateRef.current?.source_generation) {
+            if (message.generation !== lastGeneration) { lastGeneration = message.generation; lastSequence = -1; settledUtterance = -1; }
+            if (message.type === "caption_draft_clear") settle(message.utterance);
+            else if (typeof message.utterance === "number" && message.utterance > settledUtterance
+                     && typeof message.original_text === "string") {
+              const next: DraftCaption = { utterance: message.utterance, original: message.original_text,
+                                           text: typeof message.text === "string" ? message.text : null };
+              setDrafts((old) => [...old.filter((item) => item.utterance !== next.utterance), next]
+                .sort((a, b) => a.utterance - b.utterance).slice(-3));
+            }
+          }
+          if (message.type === "reset") { setCaptions([]); setDrafts([]); }
+          if (message.type === "error" || (message.type === "gap" && !QUIET_GAPS.has(message.reason))) {
+            setError(interpretationNotice(message.reason ?? message.code));
+          }
         } catch { setError("서버 상태 메시지를 읽지 못했습니다. / Invalid server status message."); }
       };
       socket.onclose = (event) => {
@@ -120,7 +154,7 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   useEffect(() => {
     const log = captionLog.current;
     if (log) log.scrollTop = log.scrollHeight;
-  }, [captions, showOriginal]);
+  }, [captions, drafts, showOriginal]);
 
   useEffect(() => {
     if (role !== "speaker" || !state?.can_control) return;
@@ -230,9 +264,15 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
         <button className="btn btn-secondary btn-small" type="button" onClick={toggleFullscreen}>전체 화면 / Full screen</button>
       </div>
       <div className="caption-log" ref={captionLog} role="log" aria-live="polite" aria-label="실시간 자막 / Live captions">
-        {captions.length === 0 ? <p className="caption-placeholder">{waitingText}</p> : captions.map((caption) => <div className="caption-line" key={caption.sequence}>
+        {captions.length === 0 && drafts.length === 0 && <p className="caption-placeholder">{waitingText}</p>}
+        {captions.map((caption) => <div className="caption-line" key={caption.sequence}>
           <p className="caption-text">{caption.text}</p>
           {showOriginal && caption.sourceLanguage !== captionLanguage && <p className="caption-original">{LANGUAGE_LABEL[caption.sourceLanguage]} · {caption.original}</p>}
+        </div>)}
+        {/* Drafts change several times a second; screen readers get the confirmed line only. */}
+        {drafts.map((draft) => <div className="caption-line caption-draft" aria-hidden="true" data-testid="caption-draft" key={`draft-${draft.utterance}`}>
+          <p className="caption-text">{draft.text ?? draft.original}</p>
+          {showOriginal && draft.text !== null && draft.text !== draft.original && <p className="caption-original">{draft.original}</p>}
         </div>)}
       </div>
     </div>

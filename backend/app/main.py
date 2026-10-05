@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI):
             interpreter = OpenAITimedInterpreter(config.openai_api_key)
         audio = AudioRuntime(
             app.state.rooms, interpreter, config.livekit_url, config.livekit_api_key, config.livekit_api_secret,
+            drafts=os.getenv("PARRO_DRAFT_CAPTIONS", "1") != "0",
         )
         app.state.audio = audio
         qna = QnAService(conn, translator.translate_to if translator else None, app.state.db_lock)

@@ -269,6 +269,9 @@ h3 { margin: 0; font-size: 1rem; letter-spacing: -.025em; }
 .caption-line + .caption-line { margin-top: 12px; }
 .caption-text { margin: 0; font-size: 1.3rem; font-weight: 600; line-height: 1.55; color: var(--ink); word-break: keep-all; overflow-wrap: anywhere; }
 .caption-original { margin: 2px 0 0; font-size: .95rem; line-height: 1.5; color: var(--muted); }
+/* In-progress utterance: faint until the confirmed caption replaces it. */
+.caption-draft .caption-text { font-weight: 500; opacity: .45; }
+.caption-draft .caption-original { opacity: .6; }
 .caption-panel:fullscreen { display: flex; flex-direction: column; border: 0; border-radius: 0; background: #0f1d1a; }
 .caption-panel:fullscreen .caption-toolbar { background: #0f1d1a; border-color: #2a3c37; color: #b9c6c1; }
 .caption-panel:fullscreen .caption-log { flex: 1; max-height: none; padding: 4vh 6vw; }
