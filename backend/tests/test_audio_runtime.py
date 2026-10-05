@@ -41,7 +41,7 @@ class Provider:
         count = len(pcm) // 2
         return [TimedSpan(0, count // 2, "en", "hello"), TimedSpan(count // 2, count, "ko", "안녕")]
 
-    async def translate(self, text, language):
+    async def translate(self, text, language, context=()):
         return f"{language}: {text}"
 
     async def synthesize(self, text, language):
@@ -668,7 +668,7 @@ async def test_provider_processing_covers_translation_and_synthesis_is_audio_onl
     async def transcribe(pcm, rate):
         return [TimedSpan(0, len(pcm) // 2, "en", "confirmed")]
 
-    async def translate(text, language):
+    async def translate(text, language, context=()):
         translating.set()
         await translated.wait()
         return "번역"
@@ -867,7 +867,7 @@ async def test_failed_utterance_translation_is_skipped_not_fatal(monkeypatch):
     async def transcribe(pcm, rate):
         return [TimedSpan(0, len(pcm) // 2, "en", "hello")]
 
-    async def translate(text, language):
+    async def translate(text, language, context=()):
         if outcomes.pop(0) == "fail":
             raise RuntimeError("translation down")
         return f"{language}: {text}"
@@ -882,5 +882,34 @@ async def test_failed_utterance_translation_is_skipped_not_fatal(monkeypatch):
             ("gap", "transcription_unavailable"), ("caption", None),
         ]
         assert rooms.running and source.active
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_captions_are_translated_with_the_preceding_utterances_as_context(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    contexts = []
+
+    async def transcribe(pcm, rate):
+        index = pcm[0] - 1
+        half = len(pcm) // 4
+        return [TimedSpan(0, half, "en", f"u{index}a"), TimedSpan(half, half * 2, "en", f"u{index}b")]
+
+    async def translate(text, language, context=()):
+        if language == "ko":
+            contexts.append((text, tuple(context)))
+        return f"{language}: {text}"
+
+    provider.transcribe = transcribe
+    provider.translate = translate
+    try:
+        enqueue_chunks(source, 3)
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert sorted(contexts) == sorted([
+            ("u0a", ()), ("u0b", ("u0a",)),
+            ("u1a", ("u0a", "u0b")), ("u1b", ("u0a", "u0b", "u1a")),
+            ("u2a", ("u0b", "u1a", "u1b")), ("u2b", ("u1a", "u1b", "u2a")),
+        ])
     finally:
         await runtime.close()

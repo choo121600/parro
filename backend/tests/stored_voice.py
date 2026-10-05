@@ -421,7 +421,7 @@ class TranscriptMockInterpreter:
         return [TimedSpan(bounds[i], bounds[i + 1], language, text)
                 for i, (language, text) in enumerate(segments)]
 
-    async def translate(self, text: str, language: str) -> str:
+    async def translate(self, text: str, language: str, context=()) -> str:
         return f"[{language}] {text}"
 
     async def synthesize(self, text: str, language: str) -> bytes:
@@ -465,8 +465,8 @@ class RecordingProvider:
                                         "span_languages": [span.language for span in spans]})
         return spans
 
-    async def translate(self, text: str, language: str) -> str:
-        return await self._call("translate", self.inner.translate, text, language)
+    async def translate(self, text: str, language: str, context=()) -> str:
+        return await self._call("translate", self.inner.translate, text, language, context)
 
     async def synthesize(self, text: str, language: str) -> bytes:
         return await self._call("synthesize", self.inner.synthesize, text, language)

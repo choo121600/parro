@@ -30,6 +30,7 @@ import json
 import logging
 import math
 import wave
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -412,11 +413,11 @@ def _resolve_unknown_primary(labels: list[str], from_recovery: list[bool]) -> li
 class OpenAITimedInterpreter:
     """Whisper timed STT plus contextual language labels and text/PCM output."""
 
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, translation_model: str = "gpt-4o-mini") -> None:
         if not api_key:
             raise ValueError("OpenAITimedInterpreter requires an API key.")
         self._client = AsyncOpenAI(api_key=api_key)
-        self._translator = OpenAITextTranslator(api_key=api_key)
+        self._translator = OpenAITextTranslator(api_key=api_key, model=translation_model)
         self._close_task: asyncio.Task | None = None
 
     async def transcribe(self, pcm: bytes, sample_rate: int = SAMPLE_RATE) -> list[TimedSpan]:
@@ -595,12 +596,12 @@ class OpenAITimedInterpreter:
             return []
         return recovered
 
-    async def translate(self, text: str, language: str) -> str:
+    async def translate(self, text: str, language: str, context: Sequence[str] = ()) -> str:
         if language not in ("en", "ko"):
             raise TimedAudioError("unknown_language")
         try:
             translated = await asyncio.wait_for(
-                self._translator.translate_to(text, language),
+                self._translator.translate_caption(text, language, context),
                 timeout=TRANSLATION_TIMEOUT_SECONDS,
             )
         except TimeoutError:

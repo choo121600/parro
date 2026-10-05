@@ -203,7 +203,7 @@ async def test_captioner_drops_late_drafts_for_finalized_utterances():
     stream = FakeDraftStream()
     release = asyncio.Event()
 
-    async def translate(text, language):
+    async def translate(text, language, context=()):
         await release.wait()
         return f"{language}: {text}"
 

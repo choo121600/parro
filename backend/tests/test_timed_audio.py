@@ -32,7 +32,7 @@ class _Provider:
         self.translate_calls: list[tuple[str, str]] = []
         self.synthesize_calls: list[tuple[str, str]] = []
 
-    async def translate(self, text: str, language: str) -> str:
+    async def translate(self, text: str, language: str, context=()) -> str:
         self.translate_calls.append((text, language))
         return self.translated
 
@@ -76,10 +76,12 @@ class _FakeClient:
 
 
 class _FakeTranslator:
-    def __init__(self, api_key: str) -> None:
+    def __init__(self, api_key: str, model: str = "gpt-4o-mini") -> None:
         self.api_key = api_key
+        self.contexts: list[tuple[str, ...]] = []
 
-    async def translate_to(self, text: str, language: str) -> str:
+    async def translate_caption(self, text: str, language: str, context=()) -> str:
+        self.contexts.append(tuple(context))
         return f"{language}:{text}"
 
     async def close(self) -> None:
@@ -846,7 +848,7 @@ async def test_tts_failure_preserves_translated_text_and_original_audio_as_gap()
 @pytest.mark.asyncio
 async def test_translation_failure_is_explicit_and_does_not_emit_success():
     class FailedTranslation(_Provider):
-        async def translate(self, text: str, language: str) -> str:
+        async def translate(self, text: str, language: str, context=()) -> str:
             raise RuntimeError("provider internals")
 
     generator = prepare_segments(
@@ -917,3 +919,38 @@ async def test_transcribe_returns_no_spans_for_an_utterance_without_words(monkey
     interpreter, client = _interpreter(monkeypatch, [], _labels())
     assert await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE) == []
     assert not client.chat.completions.calls  # No labelling call for an empty utterance.
+
+
+@pytest.mark.asyncio
+async def test_caption_translation_sends_context_separately_from_the_utterance(monkeypatch):
+    from app.translation.providers import openai_text
+
+    sent = []
+
+    class _Stream:
+        def __init__(self):
+            self.done = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.done:
+                raise StopAsyncIteration
+            self.done = True
+            return SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="번역"))])
+
+    async def create(**kwargs):
+        sent.append(kwargs["messages"])
+        return _Stream()
+
+    translator = openai_text.OpenAITextTranslator("key")
+    translator._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    assert await translator.translate_caption("the scheduler", "ko", ["We use Airflow.", " "]) == "번역"
+    assert await translator.translate_caption("hello", "ko") == "번역"
+    with_context, without = sent
+    assert with_context[1]["content"] == (
+        "Preceding speech (context only, do not translate):\nWe use Airflow.\n\nCurrent utterance:\nthe scheduler"
+    )
+    assert "Translate only the current utterance" in with_context[0]["content"]
+    assert without[1]["content"] == "hello"

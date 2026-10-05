@@ -15,6 +15,8 @@ SAMPLE_WIDTH_BYTES = 2
 MAX_INPUT_SECONDS = 8
 MAX_TTS_SECONDS = 30
 TRANSLATION_TIMEOUT_SECONDS = 20
+# Preceding utterances given to caption translation as context.
+TRANSLATION_CONTEXT_UTTERANCES = 3
 TTS_TIMEOUT_SECONDS = 30
 # Whole-chunk transcription budget the room runtime enforces around
 # SegmentProvider.transcribe; providers plan internal requests against it.
@@ -92,7 +94,7 @@ class PreparedSegment:
 
 
 class SegmentProvider(Protocol):
-    async def translate(self, text: str, language: str) -> str: ...
+    async def translate(self, text: str, language: str, context: Sequence[str] = ()) -> str: ...
 
     async def synthesize(self, text: str, language: str) -> bytes: ...
 
@@ -172,6 +174,7 @@ async def _prepare_one(
     provider: SegmentProvider,
     sequence: int,
     synthesize: bool = True,
+    context: Sequence[str] = (),
 ) -> PreparedSegment:
     source_bytes = pcm[
         span.start_sample * SAMPLE_WIDTH_BYTES : span.end_sample * SAMPLE_WIDTH_BYTES
@@ -179,7 +182,7 @@ async def _prepare_one(
     target_language = "ko" if span.language == "en" else "en"
     try:
         translated_text = await asyncio.wait_for(
-            provider.translate(span.text, target_language),
+            provider.translate(span.text, target_language, context),
             timeout=TRANSLATION_TIMEOUT_SECONDS,
         )
     except TimeoutError:
@@ -217,6 +220,7 @@ async def prepare_segments(
     first_sequence: int = 0,
     sample_rate: int = SAMPLE_RATE,
     synthesize: bool = True,
+    context: Sequence[str] = (),
 ) -> AsyncIterator[PreparedSegment]:
     """Prepare original/translated audio and yield in source speech order.
 
@@ -234,8 +238,10 @@ async def prepare_segments(
     next_emission = 0
     try:
         for span in spans:
+            # Each span is translated with the speech before it (earlier spans included).
+            preceding = tuple([*context, *(item.text for item in spans[:next_index])][-TRANSLATION_CONTEXT_UTTERANCES:])
             pending[next_index] = asyncio.create_task(
-                _prepare_one(pcm, span, provider, first_sequence + next_index, synthesize)
+                _prepare_one(pcm, span, provider, first_sequence + next_index, synthesize, preceding)
             )
             next_index += 1
             if len(pending) >= _MAX_PREPARED_IN_FLIGHT:

@@ -25,7 +25,7 @@ from app.rooms.drafts import DraftCaptioner
 from app.reliability import await_finalization, finalize_resources
 from app.rooms.service import RoomConflictError
 from app.translation.timed import (
-    TRANSCRIBE_TIMEOUT_SECONDS, TimedAudioError, prepare_segments, recovery_degraded, synthesize_audio,
+    TRANSCRIBE_TIMEOUT_SECONDS, TRANSLATION_CONTEXT_UTTERANCES, TimedAudioError, prepare_segments, recovery_degraded, synthesize_audio,
 )
 
 log = logging.getLogger(__name__)
@@ -90,6 +90,8 @@ class MicrophoneInput:
     sequence: int = 0
     utterance: int = 0
     drafts: DraftCaptioner | None = None
+    # Recently captioned source text: context for translating the next utterance.
+    recent_text: deque[str] = field(default_factory=lambda: deque(maxlen=TRANSLATION_CONTEXT_UTTERANCES))
     active: bool = True
     opened_at: float = field(default_factory=time.monotonic)
     # Optional code-switch recoveries the provider abandoned (primary words kept).
@@ -359,7 +361,7 @@ class AudioRuntime:
                             # Captions go out as soon as text is ready; speech synthesis belongs to
                             # the optional audio branch below.
                             prepared = prepare_segments(chunk.pcm, spans, self.provider, source.sequence, RATE,
-                                                        synthesize=False)
+                                                        synthesize=False, context=tuple(source.recent_text))
                             segments = [segment async for segment in prepared]
                         except (TimedAudioError, TimeoutError) as error:
                             # One utterance's transcription/translation failing skips only
@@ -381,6 +383,7 @@ class AudioRuntime:
                             if source.drafts:
                                 source.drafts.finalize(chunk.utterance)  # No draft may follow a confirmed caption.
                             source.sequence = segment.sequence + 1
+                            source.recent_text.append(segment.span.text)
                             for language in ("en", "ko"):
                                 await emit(language, {
                                     "type": "caption", "room_id": source.room_id,

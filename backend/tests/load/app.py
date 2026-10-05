@@ -376,7 +376,7 @@ class MockTimedInterpreter:
             )
         ]
 
-    async def translate(self, text: str, language: str) -> str:
+    async def translate(self, text: str, language: str, context=()) -> str:
         context, original_language = self._context(text)
         if language not in ("en", "ko") or language == original_language:
             raise ValueError("Invalid load-test translation target.")
@@ -400,8 +400,8 @@ class InstrumentedTimedProvider:
     async def transcribe(self, pcm: bytes, sample_rate: int = SAMPLE_RATE):
         return await self.telemetry.invoke("transcribe", self.provider.transcribe, pcm, sample_rate)
 
-    async def translate(self, text: str, language: str) -> str:
-        return await self.telemetry.invoke("translate", self.provider.translate, text, language)
+    async def translate(self, text: str, language: str, context=()) -> str:
+        return await self.telemetry.invoke("translate", self.provider.translate, text, language, context)
 
     async def synthesize(self, text: str, language: str) -> bytes:
         return await self.telemetry.invoke("synthesize", self.provider.synthesize, text, language)

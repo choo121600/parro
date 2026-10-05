@@ -50,7 +50,9 @@ async def lifespan(app: FastAPI):
             translator = OpenAITextTranslator(
                 config.openai_api_key, model=os.getenv("OPENAI_TRANSLATION_MODEL", "gpt-4o-mini"),
             )
-            interpreter = OpenAITimedInterpreter(config.openai_api_key)
+            interpreter = OpenAITimedInterpreter(
+                config.openai_api_key, translation_model=os.getenv("OPENAI_TRANSLATION_MODEL", "gpt-4o-mini"),
+            )
         audio = AudioRuntime(
             app.state.rooms, interpreter, config.livekit_url, config.livekit_api_key, config.livekit_api_secret,
             drafts=os.getenv("PARRO_DRAFT_CAPTIONS", "1") != "0",
