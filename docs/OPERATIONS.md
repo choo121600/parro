@@ -203,7 +203,11 @@ at most 300s. Explicitly set server `PARRO_LOAD_MAX_ACTIVE_SOURCE_SECONDS` at le
 warmup + steady + drain, at most 2100. **Default server 1800 fails the default
 driver's required 30 + 1800 + 30 = 1860**; neither side auto-raises the cap.
 The bound is cumulative per-room source connection time, not receiver steady time.
-Generator RSS defaults to 2048 MiB (`--rss-limit-mb`, 64–8192); receipt freshness
+Receivers are sharded into worker processes (`--listeners-per-worker`, 1–30,
+default 25). `--rss-limit-mb` (default 2048 MiB, 64–8192) bounds each generator
+process separately (coordinator and every worker), not their total. A worker closes
+its receivers and exits when its stdin closes, its stdout pipe breaks, or its parent
+PID changes (a coordinator that died without closing stdin); receipt freshness
 defaults to 20s (`--receipt-window-seconds`, 5–60). Agree budgets before increasing.
 
 Live is a separate profile with **three simultaneous upstreams, one per room**,
@@ -216,7 +220,8 @@ mono signed-16 PCM 24 kHz WAV of at most 7.5s/1 MiB, and the driver's exact
 `PARRO_LOAD_APPROVED_AUDIO_SHA256`. Set the same explicitly approved
 `PARRO_LOAD_MAX_PROVIDER_CALLS` on both sides; it defaults to zero/live disabled.
 The current ceiling is 65536, **not a default budget or recommendation**. An
-1800s three-span EN/KO/EN profile can need 5400 requests plus warmup/retries;
+1800s three-span EN/KO/EN profile can need 5400 requests plus warmup/retries
+and up to three code-switch gap-recovery STT requests per chunk;
 both SDK clients' outbound requests and retries share the exact cap. Exhaustion
 fails explicitly; no automatic budget increase. Never disclose fixture text/PCM.
 

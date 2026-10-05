@@ -3,6 +3,8 @@
 Browser-first English ↔ Korean interpretation for events, with organizer,
 speaker, and audience interfaces. Apache-2.0.
 
+한국어 운영 가이드: [docs/GUIDE.md](docs/GUIDE.md)
+
 ## Current capabilities
 
 The first delivery stage is event operations: administrator login, persistent

@@ -40,6 +40,59 @@ Latest actual repaired RTC `artifacts/g009-browser/3af70a5d9891ef7fc5a7be0b/{run
 
 Limits: arbitrary unsampled double-fork escape is not guaranteed; Darwin process birth uses second resolution; zombies are non-running, with OS reaping rather than direct grandchild waitpid; a hard total bound cannot also guarantee drain of arbitrarily blocking observation. No paid/public/physical/device/live-human/native-reconnection/450×1800s proof. Canonical goals/ledger determine later decisions; fresh generation-8 cohort remains pending.
 
+### G011 stored-voice live verification (synthesized macOS TTS, not human/physical)
+
+Corpus `artifacts/g011-stored-voice/corpus/` (private, gitignored): three macOS `say` renders, 24kHz mono S16, `room-a-en-ko-en.wav` (3.70s), `room-b-ko-en.wav` (4.20s), `room-c-en-ko.wav` (3.58s), each with intra-utterance EN/KO switching. Harness `python -m tests.stored_voice` publishes one fixture per room over loopback LiveKit, with one EN and one KO listener per room; `tests/test_stored_voice.py` passes offline.
+
+The first live run (`live-report.json`, 12/40 attempts) exposed a product defect: whisper-1 returned only the Korean phrase of each code-switched utterance, and its span swallowed the English audio. Repair in `app/translation/providers/openai_timed.py`: after the whole-chunk request, energized gaps that the returned words leave uncovered are re-transcribed (at most 3 extra regions, so at most 4 STT requests per chunk). Fully covered chunks still cost exactly one request.
+
+The post-repair live run (`live-report-2.json`, 24/28 attempts, 0 refused) gave `success=true` and `expectations_met=true`. All three rooms received the expected source-language order (en-ko-en, ko-en, en-ko), with translated captions and energized RTC audio for both listeners, cross-room isolation and clean teardown. Latency from end of utterance:
+
+- first caption: p50 8.21s, p95 15.76s (n=3);
+- translated playout start estimate: p50 10.79s, p95 17.30s (n=6);
+- RTC energy onset: p50 12.18s, p95 17.79s.
+
+With samples this small, p95 is effectively the maximum.
+
+This misses the 2–4s target. Total live attempts this session: 36 of the 40 authorized. This is synthesized-voice evidence only; human bilingual speech, a physical mic and acoustic audibility (G002) remain unproven.
+
+The joined generation-10 to generation-12 reviews led to these follow-up changes:
+
+- Recovered gap words are now filtered with Whisper's own skip rule: a recovered segment is dropped only when `no_speech_prob > 0.6` and `avg_logprob <= -1.0`.
+- Recovered words shorter than 0.02s are discarded before the merge, and recovered words labeled outside EN/KO are dropped after labeling. If span building still fails while recovered words are present, spans are rebuilt from the primary words and their labels, with no extra call. A primary word labeled unknown, or an empty primary group, still fails closed.
+- Recovered words that duplicate the adjacent primary words are dropped.
+- A recovery failure degrades to primary-only words with a code-only warning instead of stopping the room. Each degraded, skipped or partially dropped recovery increments the `recovery_degraded` event counter in `GET /api/rooms/{room_id}/state`. The count covers the current microphone connection, resets when a new connection opens, and can add two events for one chunk; it is not shown in the UI.
+- Recovery is skipped when less than about 10s of the 30s per-chunk deadline remains (an 8s labeling reserve plus a 2s minimum recovery timeout). The runtime and the provider share that deadline through `TRANSCRIBE_TIMEOUT_SECONDS` in `app/translation/timed.py`.
+
+These changes are verified offline only. The mock real-RTC run uses `TranscriptMockInterpreter`, which does not execute `openai_timed` recovery, so it proves only the harness and RTC path. `live-report-2.json` predates them: the remaining 4 of 40 authorized attempts are not enough for another live run, so no further live call was made. A stretched middle word can still hide a phrase; this remains a documented limitation.
+
+### G012 local capacity attempt (mock provider, loopback SFU)
+
+Driver repairs in `tests/load/room_load.py`:
+
+- `GATHER_ONCE` ICE avoids per-room fd exhaustion; the old hang at about 87 receiver `rtc.Room` objects (connection setups) hit macOS OPEN_MAX.
+- A bounded setup watchdog fails explicitly with `listener_setup_watchdog_exceeded`.
+- Receivers are sharded across worker processes (25 per worker), because SDK audio-event fan-out is O(N²) in one process.
+
+All `tests/load` tests pass offline. Every attempt in `artifacts/g012-load/` is listed below in run order. The host is an M1 Pro laptop with a load average of about 34 on 10 cores. **None of the 1800s runs succeeded.** The artifacts record only the failure codes; CPU saturation is inferred from host load and worker CPU sampling, not recorded as a cause.
+
+| Attempt (rooms×listeners×steady s) | Result |
+|---|---|
+| smoke 3×2×10 | pass. Run before the driver fixes. |
+| probe 3×150×60 | hung at 87 setups. The orchestrator killed it at 1260s, so there is no driver report. This was the pre-fix fd exhaustion. |
+| smoke2 3×2×10 | pass |
+| probe 3×30×20 | 90/90 validated, 19.3s, then `steady_receiver_receipts_missing` |
+| probe 3×20×20 | pass: 60/60 validated for 20s. This is the largest passing configuration. |
+| probe 3×150×10 (sharded) | `listener_start_TimeoutError`, 0 validated |
+| 3×20×1800 | `decoded_identity_missing_or_ambiguous_spectral_identity`, 0 validated |
+| 3×20×1800 (retry) | 60/60 validated, then `steady_receiver_receipts_missing` after 227s of validated steady state |
+| 3×10×1800 | 30/30 validated, then `steady_receiver_receipts_missing` after 61s |
+| 3×150×1800 | `listener_setup_watchdog_exceeded`: 373 setups, p95 186s, 0 validated |
+
+`connection_setup_seconds` includes worker spawn and queueing time. Driver-reported `cleanup_failures` were empty in every run that produced a driver report. For probe-150x60, only the orchestrator-level cleanup is known: no leftover containers or processes were observed. No `parro-g012` containers remained after any run.
+
+Capacity is **not** demonstrated. The 3×150×1800 acceptance needs a dedicated load host with the SFU and generators separated (G003).
+
 ### G010 PRE-REVIEW capture and report finalization checkpoint
 
 Generation-8 join: Cleaner PASS/QA passed, Architect P1 `G009-ARCH-B1` blocked capture/report I/O that could replace the primary error or drop secondaries. G010 active/G009+G008 review-blocked at this checkpoint; fresh generation-9 review pending, not completion/approval/pause. Every earlier source/receipt/invalid transcript, G008 SDK diagnostic and nonzero-loss result remains unchanged.
