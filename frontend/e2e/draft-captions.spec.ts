@@ -38,11 +38,15 @@ test("in-progress draft is faint and replaced by the confirmed caption", async (
   await expect(draft).toHaveText("오늘 우리는 이야기할");
   expect(Number(await draft.locator(".caption-text").evaluate((node) => getComputedStyle(node).opacity))).toBeLessThan(0.6);
   await expect(draft).toHaveAttribute("aria-hidden", "true");
+  // Tag the draft's element: the confirmed caption must reuse it (settle in place, no jump).
+  await draft.evaluate((node) => { node.dataset.marker = "draft-0"; });
 
   send({ type: "caption", room_id: roomId, generation, sequence: 0, utterance: 0, text: "오늘은 Airflow에 대해 이야기하겠습니다.",
          original_text: "Today we are going to talk about Airflow.", source_language: "en", confirmed: true });
   await expect(draft).toHaveCount(0);
   await expect(log.locator(".caption-line .caption-text")).toHaveText(["오늘은 Airflow에 대해 이야기하겠습니다."]);
+  await expect(log.locator('[data-marker="draft-0"]')).toHaveText("오늘은 Airflow에 대해 이야기하겠습니다.");
+  await expect(log.locator('[data-marker="draft-0"]')).not.toHaveAttribute("aria-hidden");
 
   // A late draft of a confirmed utterance is ignored; the next utterance drafts again.
   send({ type: "caption_draft", room_id: roomId, generation, utterance: 0, original_text: "stale", text: "늦은 초안" });
@@ -57,5 +61,71 @@ test("in-progress draft is faint and replaced by the confirmed caption", async (
   await expect(draft).toHaveCount(0);
   await expect(log).not.toContainText("늦은 초안");
   await audience.screenshot({ path: "test-results/draft-captions.png", fullPage: true });
+  await context.close();
+});
+
+test("subtitle view keeps the newest lines, history and caption size persist", async ({ page, browser }) => {
+  await page.goto("/organizer/");
+  await page.getByLabel(/사용자 이름/).fill("e2e-admin");
+  await page.getByLabel(/비밀번호/).fill("parro-e2e-password-only");
+  await page.getByRole("button", { name: "로그인 / Sign in" }).click();
+  await page.getByLabel("행사 이름", { exact: true }).fill("subtitle view browser test");
+  const response = page.waitForResponse((r) => r.url().endsWith("/api/events") && r.request().method() === "POST");
+  await page.getByRole("button", { name: "행사 만들기", exact: true }).click();
+  const event = await (await response).json() as { join_token: string; rooms: { id: string }[] };
+
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const audience = await context.newPage();
+  let send: (message: object) => void = () => { throw new Error("caption stream not connected"); };
+  let resolveConnected: () => void = () => {};
+  let connected = new Promise<void>((resolve) => { resolveConnected = resolve; });
+  await audience.routeWebSocket(/\/api\/rooms\/[^/]+\/stream/, (socket) => {
+    send = (message) => socket.send(JSON.stringify(message));
+    resolveConnected();
+  });
+  await audience.goto(`/audience/?event=${event.join_token}`);
+  await audience.getByRole("button", { name: /^Talk 1/ }).click();
+  await audience.getByRole("button", { name: "한국어 Korean · 한국어" }).click();
+  await connected;
+  const roomId = event.rooms[0].id;
+  const state = await audience.evaluate(async (id) => (await fetch(`/api/rooms/${id}/state`, { headers: { "X-Parro-Role": "audience" } })).json(), roomId);
+  const generation = state.source_generation;
+  send({ type: "state", snapshot: { ...state, running: true, audio_supported: true, input_connected: true } });
+
+  const log = audience.getByRole("log", { name: "실시간 자막 / Live captions" });
+  const lines = log.locator(".caption-line .caption-text");
+  for (let index = 0; index < 5; index += 1) {
+    send({ type: "caption", room_id: roomId, generation, sequence: index, utterance: index, text: `문장 ${index}`,
+           original_text: `Sentence ${index}`, source_language: "en", confirmed: true });
+  }
+  await expect(lines).toHaveText(["문장 2", "문장 3", "문장 4"]);
+  // A code-switched utterance arrives as two segments but reads as one line.
+  send({ type: "caption", room_id: roomId, generation, sequence: 5, utterance: 5, text: "그리고", original_text: "and", source_language: "en", confirmed: true });
+  send({ type: "caption", room_id: roomId, generation, sequence: 6, utterance: 5, text: "끝입니다.", original_text: "that's it.", source_language: "en", confirmed: true });
+  await expect(lines).toHaveText(["문장 3", "문장 4", "그리고 끝입니다."]);
+
+  const history = audience.getByRole("button", { name: "이전 자막 / History" });
+  await history.click();
+  await expect(history).toHaveAttribute("aria-pressed", "true");
+  await expect(lines).toHaveText(["문장 0", "문장 1", "문장 2", "문장 3", "문장 4", "그리고 끝입니다."]);
+  await history.click();
+  await expect(lines).toHaveCount(3);
+
+  const size = async () => Number.parseFloat(await lines.first().evaluate((node) => getComputedStyle(node).fontSize));
+  const before = await size();
+  await audience.getByRole("button", { name: "자막 크게 / Larger captions" }).click();
+  await audience.getByRole("button", { name: "자막 크게 / Larger captions" }).click();
+  await expect(audience.getByTestId("caption-scale")).toHaveText("145%");
+  expect(await size()).toBeCloseTo(before * 1.45, 0);
+
+  // The chosen size survives a reload.
+  connected = new Promise<void>((resolve) => { resolveConnected = resolve; });
+  await audience.reload();
+  await connected;  // The joined session reopens the room directly.
+  await expect(audience.getByTestId("caption-scale")).toHaveText("145%");
+
+  await audience.getByRole("button", { name: "전체 화면 / Full screen" }).click();
+  await expect.poll(() => audience.evaluate(() => document.fullscreenElement?.className ?? "")).toContain("caption-panel");
+  await audience.screenshot({ path: "test-results/subtitle-view.png" });
   await context.close();
 });

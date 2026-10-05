@@ -5,11 +5,52 @@ import type { startListening, startMicrophone } from "./audio";
 interface Props { roomId: string; role: Role; session: SessionInfo; language?: Language }
 type MicHandle = Awaited<ReturnType<typeof startMicrophone>>;
 type ListenerHandle = Awaited<ReturnType<typeof startListening>>;
-interface Caption { sequence: number; text: string; original: string; sourceLanguage: Language }
+interface Caption { sequence: number; utterance: number | null; text: string; original: string; sourceLanguage: Language }
 // Utterances not yet confirmed (newest may still be spoken): shown faintly until replaced.
 interface DraftCaption { utterance: number; text: string | null; original: string }
 
+// One displayed subtitle line: an utterance's confirmed segments, or its draft.
+interface CaptionLine { key: string; text: string; original: string; sourceLanguage: Language | null; draft: boolean }
+
 const LANGUAGE_LABEL: Record<Language, string> = { ko: "한국어", en: "English" };
+// Subtitle view shows the newest lines; history shows everything received.
+const SUBTITLE_LINES = 3;
+const CAPTION_SCALES = [0.85, 1, 1.2, 1.45, 1.75, 2.1];
+const CAPTION_SCALE_KEY = "parro.captionScale";
+
+function storedCaptionScale(): number {
+  try {
+    const value = Number(localStorage.getItem(CAPTION_SCALE_KEY));
+    return CAPTION_SCALES.includes(value) ? value : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function captionLines(captions: Caption[], drafts: DraftCaption[]): CaptionLine[] {
+  const lines: CaptionLine[] = [];
+  let last: { utterance: number | null; line: CaptionLine } | null = null;
+  for (const caption of captions) {
+    // Segments of one utterance (e.g. a language switch) share one line.
+    if (last && caption.utterance !== null && last.utterance === caption.utterance
+        && last.line.sourceLanguage === caption.sourceLanguage) {
+      last.line.text = `${last.line.text} ${caption.text}`;
+      last.line.original = `${last.line.original} ${caption.original}`;
+      continue;
+    }
+    const line: CaptionLine = { key: caption.utterance === null ? `s-${caption.sequence}` : `u-${caption.utterance}-${caption.sequence}`,
+                                text: caption.text, original: caption.original, sourceLanguage: caption.sourceLanguage, draft: false };
+    // The first line of an utterance takes over its draft's element, so the draft is confirmed in place.
+    if (caption.utterance !== null && !(last && last.utterance === caption.utterance)) line.key = `u-${caption.utterance}`;
+    lines.push(line);
+    last = { utterance: caption.utterance, line };
+  }
+  for (const draft of drafts) {
+    lines.push({ key: `u-${draft.utterance}`, text: draft.text ?? draft.original, original: draft.original,
+                 sourceLanguage: null, draft: true });
+  }
+  return lines;
+}
 // Optional audio may skip a segment; captions are unaffected, so these stay quiet.
 // One skipped utterance is transient; repeated transcription failure arrives as an error.
 const QUIET_GAPS = new Set(["audio_behind", "media_unavailable", "speech_synthesis_unavailable", "transcription_unavailable"]);
@@ -31,6 +72,8 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   const [drafts, setDrafts] = useState<DraftCaption[]>([]);
   const [captionLanguage, setCaptionLanguage] = useState<Language>(language);
   const [showOriginal, setShowOriginal] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [captionScale, setCaptionScale] = useState(storedCaptionScale);
   const captionPanel = useRef<HTMLDivElement | null>(null);
   const captionLog = useRef<HTMLDivElement | null>(null);
   const stateRef = useRef<RoomState | null>(null);
@@ -101,11 +144,12 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
               lastSequence = message.sequence;
               const caption: Caption = {
                 sequence: message.sequence,
+                utterance: typeof message.utterance === "number" ? message.utterance : null,
                 text: message.text,
                 original: typeof message.original_text === "string" ? message.original_text : message.text,
                 sourceLanguage: message.source_language === "en" ? "en" : "ko",
               };
-              setCaptions((old) => [...old.slice(-49), caption]);
+              setCaptions((old) => [...old.slice(-199), caption]);
             }
           }
           if ((message.type === "caption_draft" || message.type === "caption_draft_clear")
@@ -154,7 +198,14 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   useEffect(() => {
     const log = captionLog.current;
     if (log) log.scrollTop = log.scrollHeight;
-  }, [captions, drafts, showOriginal]);
+  }, [captions, drafts, showOriginal, showHistory, captionScale]);
+
+  function resizeCaptions(step: number) {
+    const index = CAPTION_SCALES.indexOf(captionScale) + step;
+    const next = CAPTION_SCALES[Math.min(CAPTION_SCALES.length - 1, Math.max(0, index))];
+    setCaptionScale(next);
+    try { localStorage.setItem(CAPTION_SCALE_KEY, String(next)); } catch { /* Storage may be unavailable; the size still applies. */ }
+  }
 
   useEffect(() => {
     if (role !== "speaker" || !state?.can_control) return;
@@ -244,6 +295,7 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
     }
   }
 
+  const lines = captionLines(captions, drafts);
   const waitingText = !state ? "방 상태 확인 중… / Checking room…"
     : !state.running ? "통역이 시작되면 발표 내용이 여기에 자막으로 표시됩니다. / Captions appear here once interpretation starts."
     : !state.input_connected ? "발표자 마이크 연결을 기다리는 중입니다. / Waiting for the speaker's microphone."
@@ -256,23 +308,31 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
 
   return <section className="card" aria-label="실시간 자막과 통역 상태">
     <div className="card-head"><div><p className="section-kicker">Live captions · 실시간 자막</p><h2>실시간 자막 <span className="muted">/ Live captions</span></h2></div>{state?.running && <span className="status-pill complete">진행 중 · Live</span>}</div>
-    <div className="caption-panel" ref={captionPanel}>
+    <div className={`caption-panel${showHistory ? " caption-history" : ""}`} ref={captionPanel}
+         style={{ "--caption-scale": captionScale } as React.CSSProperties}>
       <div className="caption-toolbar">
         {role === "audience" ? <span className="language-pill">{LANGUAGE_LABEL[captionLanguage]}</span> :
           <label className="caption-toggle">자막 언어 / Language <select className="input input-compact" value={captionLanguage} onChange={(event) => setCaptionLanguage(event.target.value as Language)}><option value="ko">한국어</option><option value="en">English</option></select></label>}
         <label className="caption-toggle"><input type="checkbox" checked={showOriginal} onChange={(event) => setShowOriginal(event.target.checked)} /> 원문 함께 보기 / Show original</label>
+        <span className="caption-size" role="group" aria-label="자막 크기 / Caption size">
+          <button className="btn btn-secondary btn-small" type="button" aria-label="자막 작게 / Smaller captions" disabled={captionScale === CAPTION_SCALES[0]} onClick={() => resizeCaptions(-1)}>가−</button>
+          <span data-testid="caption-scale">{Math.round(captionScale * 100)}%</span>
+          <button className="btn btn-secondary btn-small" type="button" aria-label="자막 크게 / Larger captions" disabled={captionScale === CAPTION_SCALES[CAPTION_SCALES.length - 1]} onClick={() => resizeCaptions(1)}>가+</button>
+        </span>
+        <button className="btn btn-secondary btn-small" type="button" aria-pressed={showHistory} onClick={() => setShowHistory((value) => !value)}>이전 자막 / History</button>
         <button className="btn btn-secondary btn-small" type="button" onClick={toggleFullscreen}>전체 화면 / Full screen</button>
       </div>
       <div className="caption-log" ref={captionLog} role="log" aria-live="polite" aria-label="실시간 자막 / Live captions">
-        {captions.length === 0 && drafts.length === 0 && <p className="caption-placeholder">{waitingText}</p>}
-        {captions.map((caption) => <div className="caption-line" key={caption.sequence}>
-          <p className="caption-text">{caption.text}</p>
-          {showOriginal && caption.sourceLanguage !== captionLanguage && <p className="caption-original">{LANGUAGE_LABEL[caption.sourceLanguage]} · {caption.original}</p>}
-        </div>)}
-        {/* Drafts change several times a second; screen readers get the confirmed line only. */}
-        {drafts.map((draft) => <div className="caption-line caption-draft" aria-hidden="true" data-testid="caption-draft" key={`draft-${draft.utterance}`}>
-          <p className="caption-text">{draft.text ?? draft.original}</p>
-          {showOriginal && draft.text !== null && draft.text !== draft.original && <p className="caption-original">{draft.original}</p>}
+        {lines.length === 0 && <p className="caption-placeholder">{waitingText}</p>}
+        {/* Drafts change several times a second; screen readers get confirmed lines only. A draft's
+            element is reused by its confirmed caption, so the line settles in place. */}
+        {(showHistory ? lines : lines.slice(-SUBTITLE_LINES)).map((line) => <div
+          className={`caption-line${line.draft ? " caption-draft" : ""}`} key={line.key}
+          aria-hidden={line.draft ? "true" : undefined} data-testid={line.draft ? "caption-draft" : "caption-line"}>
+          <p className="caption-text">{line.text}</p>
+          {showOriginal && (line.draft
+            ? line.text !== line.original && <p className="caption-original">{line.original}</p>
+            : line.sourceLanguage !== captionLanguage && line.sourceLanguage && <p className="caption-original">{LANGUAGE_LABEL[line.sourceLanguage]} · {line.original}</p>)}
         </div>)}
       </div>
     </div>

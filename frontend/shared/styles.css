@@ -267,16 +267,20 @@ h3 { margin: 0; font-size: 1rem; letter-spacing: -.025em; }
 .caption-log { max-height: 46vh; min-height: 160px; overflow-y: auto; padding: 14px 18px; scroll-behavior: smooth; }
 .caption-placeholder { margin: 0; color: var(--muted); font-size: 1.05rem; line-height: 1.6; }
 .caption-line + .caption-line { margin-top: 12px; }
-.caption-text { margin: 0; font-size: 1.3rem; font-weight: 600; line-height: 1.55; color: var(--ink); word-break: keep-all; overflow-wrap: anywhere; }
-.caption-original { margin: 2px 0 0; font-size: .95rem; line-height: 1.5; color: var(--muted); }
+.caption-size { display: inline-flex; align-items: center; gap: 6px; }
+.caption-size span { min-width: 3.2em; text-align: center; font-variant-numeric: tabular-nums; }
+.caption-text { margin: 0; font-size: calc(1.5rem * var(--caption-scale, 1)); transition: opacity .25s ease; font-weight: 600; line-height: 1.55; color: var(--ink); word-break: keep-all; overflow-wrap: anywhere; }
+.caption-original { margin: 2px 0 0; font-size: calc(1rem * var(--caption-scale, 1)); transition: opacity .25s ease; line-height: 1.5; color: var(--muted); }
 /* In-progress utterance: faint until the confirmed caption replaces it. */
-.caption-draft .caption-text { font-weight: 500; opacity: .45; }
+.caption-draft .caption-text { opacity: .45; }
 .caption-draft .caption-original { opacity: .6; }
 .caption-panel:fullscreen { display: flex; flex-direction: column; border: 0; border-radius: 0; background: #0f1d1a; }
 .caption-panel:fullscreen .caption-toolbar { background: #0f1d1a; border-color: #2a3c37; color: #b9c6c1; }
 .caption-panel:fullscreen .caption-log { flex: 1; max-height: none; padding: 4vh 6vw; }
-.caption-panel:fullscreen .caption-text { font-size: clamp(2rem, 4.2vw, 4rem); color: #fff; }
-.caption-panel:fullscreen .caption-original { font-size: clamp(1.1rem, 2vw, 1.8rem); color: #9fb1ab; }
+/* Subtitle view: the newest lines sit at the bottom like broadcast subtitles. */
+.caption-panel:fullscreen:not(.caption-history) .caption-log { display: flex; flex-direction: column; justify-content: flex-end; }
+.caption-panel:fullscreen .caption-text { font-size: calc(clamp(2rem, 4.2vw, 4rem) * var(--caption-scale, 1)); color: #fff; }
+.caption-panel:fullscreen .caption-original { font-size: calc(clamp(1.1rem, 2vw, 1.8rem) * var(--caption-scale, 1)); color: #9fb1ab; }
 .caption-panel:fullscreen .caption-placeholder { font-size: clamp(1.4rem, 2.6vw, 2.4rem); color: #9fb1ab; }
 .audio-option { padding: 12px 14px; border: 1px dashed var(--line); border-radius: 12px; }
 .audio-option-title { margin: 0 0 4px; font-weight: 700; color: var(--ink-soft); }
