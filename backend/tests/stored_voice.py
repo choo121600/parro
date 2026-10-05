@@ -42,7 +42,7 @@ from livekit import rtc
 from websockets.exceptions import ConnectionClosed
 
 from app.reliability import await_finalization, finalize_resources
-from app.rooms.runtime import MAX_CHUNK_SAMPLES, SILENCE_SAMPLES
+from app.rooms.runtime import MAX_CHUNK_SAMPLES, VOICED_RMS, utterance_ends
 from app.translation.timed import SAMPLE_RATE, TimedAudioError, TimedSpan
 from tests.load import sine_pcm
 from tests.load.room_load import (
@@ -62,7 +62,6 @@ MAX_PROVIDER_CALLS = 200
 FORBIDDEN_PORTS = frozenset({43173, 43800, 43780, 43781, 43782})
 FRAME_SAMPLES = 2048  # frontend/shared/audio.ts PCM_CHUNK_SAMPLES
 LEAD_SILENCE_FRAMES = 6
-VOICED_RMS = 180.0  # mirrors AudioRuntime.feed's utterance-boundary candidate
 ENERGIZED_RMS = 50.0
 FLUSH_GRACE_SECONDS = 0.6
 SETTLE_SECONDS = 1.5
@@ -75,7 +74,7 @@ LIMITATIONS = [
     "Receivers are native Python LiveKit decoders and WebSocket clients on loopback, not browsers, mobile devices, "
     "speakers or a public network; audibility and mouth-to-ear latency are not measured.",
     "Latency is measured in one harness process clock from end-of-send of the last fixture frame; it includes the "
-    "runtime's 0.45 s silence flush window.",
+    "runtime's utterance-end silence window (0.75 s, or 1.5 s after a short fragment).",
     "Translated-audio start is estimated from timeline completion minus its PCM duration and correlated with decoded "
     "RTC energy by time only; there is no per-sample identity of original versus translated audio.",
     "Content isolation is a lexical similarity check against the supplied transcripts; it is not semantic proof.",
@@ -152,7 +151,7 @@ class Plan:
             },
             "frame_protocol": {"frame_samples": FRAME_SAMPLES, "sample_rate": SAMPLE_RATE,
                                "lead_silence_frames": LEAD_SILENCE_FRAMES,
-                               "flush": "silent frames continue until all rooms settle (>=0.45 s silence ends an utterance)"},
+                               "flush": "silent frames continue until all rooms settle (utterance_ends: 0.75 s silence after 1.5 s of speech, else 1.5 s)"},
             "limitations": LIMITATIONS,
         }
 
@@ -175,9 +174,9 @@ def build_frames(pcm: bytes) -> tuple[list[bytes], int]:
     return frames, len(frames)
 
 
-def predict_chunks(frames: list[bytes], trailing_silence_frames: int = 12) -> int:
+def predict_chunks(frames: list[bytes], trailing_silence_frames: int = 24) -> int:
     """Plan estimate of AudioRuntime utterance chunks for 24 kHz frames (no resampling)."""
-    buffered = silence = chunks = 0
+    buffered = silence = speech = chunks = 0
     for frame in [*frames, *([b"\0\0" * FRAME_SAMPLES] * trailing_silence_frames)]:
         signal = np.frombuffer(frame, dtype="<i2").astype(np.float32)
         samples = len(signal)
@@ -186,10 +185,11 @@ def predict_chunks(frames: list[bytes], trailing_silence_frames: int = 12) -> in
             continue
         buffered += samples
         silence = 0 if voiced else silence + samples
-        if silence >= SILENCE_SAMPLES or buffered >= MAX_CHUNK_SAMPLES:
+        speech += samples if voiced else 0
+        if utterance_ends(silence, speech, buffered):
             chunks += 1
             buffered = max(0, buffered - MAX_CHUNK_SAMPLES) if buffered > MAX_CHUNK_SAMPLES else 0
-            silence = 0
+            silence = speech = 0
     return chunks
 
 

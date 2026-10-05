@@ -32,7 +32,22 @@ log = logging.getLogger(__name__)
 RATE = 24000
 MAX_CHUNK_SAMPLES = RATE * 8
 PRE_ROLL_SAMPLES = int(RATE * 0.25)
-SILENCE_SAMPLES = int(RATE * 0.45)
+# Utterance segmentation. A pause ends an utterance only once it holds enough
+# speech to translate on its own; shorter fragments keep growing until a long
+# pause (or the chunk bound), so sentences are not cut at every breath.
+SILENCE_SAMPLES = int(RATE * 0.75)
+MIN_UTTERANCE_SPEECH_SAMPLES = int(RATE * 1.5)
+LONG_SILENCE_SAMPLES = int(RATE * 1.5)
+VOICED_RMS = 180.0
+
+
+def utterance_ends(silence_samples: int, speech_samples: int, buffered_samples: int) -> bool:
+    """Whether the open utterance is cut after the current frame."""
+    if buffered_samples >= MAX_CHUNK_SAMPLES:
+        return True
+    if silence_samples >= LONG_SILENCE_SAMPLES:
+        return True
+    return silence_samples >= SILENCE_SAMPLES and speech_samples >= MIN_UTTERANCE_SPEECH_SAMPLES
 # Segments of optional audio that may wait behind real-time playout per
 # language; beyond this, segment audio is skipped so captions never wait.
 PLAYOUT_BACKLOG_SEGMENTS = 4
@@ -87,6 +102,7 @@ class MicrophoneInput:
     normalized_sample: int = 0
     speech_start: int = 0
     silence_samples: int = 0
+    speech_samples: int = 0
     sequence: int = 0
     utterance: int = 0
     drafts: DraftCaptioner | None = None
@@ -219,6 +235,7 @@ class AudioRuntime:
             source.buffer.clear()
             source.pre_roll.clear()
             source.silence_samples = 0
+            source.speech_samples = 0
             return
         if source.resampler:
             pcm = b"".join(bytes(frame.data) for frame in source.resampler.push(bytearray(pcm)))
@@ -230,7 +247,7 @@ class AudioRuntime:
         # This is only a bounded utterance-boundary candidate. Language comes
         # from timed transcription, never from the energy detector.
         signal = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
-        voiced = float(np.sqrt(np.mean(signal * signal))) >= 180.0
+        voiced = float(np.sqrt(np.mean(signal * signal))) >= VOICED_RMS
         if not source.buffer:
             if not voiced:
                 source.pre_roll.extend(pcm)
@@ -245,7 +262,9 @@ class AudioRuntime:
             source.drafts.push(pcm)
         source.buffer.extend(pcm)
         source.silence_samples = 0 if voiced else source.silence_samples + samples
-        if source.silence_samples >= SILENCE_SAMPLES or len(source.buffer) >= MAX_CHUNK_SAMPLES * 2:
+        if voiced:
+            source.speech_samples += samples
+        if utterance_ends(source.silence_samples, source.speech_samples, len(source.buffer) // 2):
             # A frame may cross the bound: keep the remainder for the next
             # contiguous chunk rather than losing or duplicating any samples.
             chunk_bytes = min(len(source.buffer), MAX_CHUNK_SAMPLES * 2)
@@ -254,6 +273,7 @@ class AudioRuntime:
             del source.buffer[:chunk_bytes]
             source.speech_start += chunk_bytes // 2
             source.silence_samples = 0
+            source.speech_samples = 0
             if source.queue.full():
                 self.health[source.room_id] = {"provider_state": "error", "media_state": "stopped", "error": "audio_backlog_limit",
                                                "recovery_degraded": source.recovery_degraded[0]}

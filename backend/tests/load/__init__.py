@@ -138,7 +138,8 @@ def mock_source_pcm(run_id: str, room_id: str, source_language: str, sequence: i
                     expectations: dict[str, dict[str, int]], samples: int = 12000) -> bytes:
     """Ingestion marker followed by the source-room/language tone.
 
-    Caller must pace at 24 kHz and append >=450 ms silence to flush an utterance.
+    Caller must pace at 24 kHz and append >=1.5 s silence to flush a short utterance
+    (runtime.utterance_ends).
     Source and translated tracks are identified spectrally after lossy decoding.
     """
     return (encode_mock_marker(run_id, room_id, source_language, sequence)

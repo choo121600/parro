@@ -492,9 +492,10 @@ async def test_real_runtime_prepares_both_tones_and_whole_chunk_drain(settings, 
                 return None  # no network socket exists in this runtime-only test
 
             source = await app.state.audio.open_input(room, actor, claim["source_generation"], 24000, close_socket)
+            source.opened_at -= 5  # Fed faster than real time.
             subscriptions = {language: app.state.audio.hub.subscribe(room, language) for language in ("en", "ko")}
             try:
-                pcm = mock_source_pcm(settings.run_id, room, "en", 0, identity["tone_expectations_hz"]) + b"\0\0" * 12000
+                pcm = mock_source_pcm(settings.run_id, room, "en", 0, identity["tone_expectations_hz"]) + b"\0\0" * 38400
                 for sequence, start in enumerate(range(0, len(pcm), 960)):
                     frame = pcm[start:start + 960]
                     await app.state.audio.feed(source, {

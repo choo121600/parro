@@ -293,8 +293,8 @@ PARRO_STORED_VOICE_LIVE_AUTHORIZED=1 LIVEKIT_API_KEY=<KEY> LIVEKIT_API_SECRET=<S
 
 **보고서 읽기**: `success`, `expectations_met`, `failures`, `cleanup_failures`와 방별
 `first_caption_seconds`(마지막 fixture 프레임 전송 종료 기준), 번역 오디오 재생 추정치,
-제공자 호출 수를 확인합니다. 지연은 하나의 프로세스 시계 기준이며 런타임의 0.45초
-무음 flush 구간을 포함합니다. 스피커 가청성이나 입-귀 지연은 측정하지 않습니다.
+제공자 호출 수를 확인합니다. 지연은 하나의 프로세스 시계 기준이며 런타임의 발화 종료
+무음 구간(0.75초, 짧은 조각이면 1.5초)을 포함합니다. 스피커 가청성이나 입-귀 지연은 측정하지 않습니다.
 
 ### 6b. 실제 마이크/모바일 현장 체크리스트
 

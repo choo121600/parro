@@ -63,10 +63,11 @@ async def draft_runtime(monkeypatch, provider=None, **kwargs):
         pass
 
     source = await runtime.open_input("room", {"id": "speaker"}, 1, 24000, close_socket)
+    source.opened_at -= 5  # Tests feed faster than real time; the clock bound has its own test.
     return runtime, source, provider, rooms
 
 
-async def speak(runtime, source, voiced_frames, silent_frames=25, start=0):
+async def speak(runtime, source, voiced_frames, silent_frames=80, start=0):
     for offset in range(voiced_frames + silent_frames):
         index = start + offset
         value = VOICED if offset < voiced_frames else b"\0\0"
@@ -104,7 +105,7 @@ async def test_drafts_precede_and_are_replaced_by_the_confirmed_caption(monkeypa
         assert drafts[-1]["original_text"] == "draft 0 x5"
         assert all(row["generation"] == 1 and row["room_id"] == "room" for row in drafts)
 
-        await speak(runtime, source, voiced_frames=0, silent_frames=25, start=5)
+        await speak(runtime, source, voiced_frames=0, silent_frames=80, start=5)
         await asyncio.wait_for(source.queue.join(), 2)
         await settle()
         rows = [row for row in drain(korean) if row["type"].startswith("caption")]

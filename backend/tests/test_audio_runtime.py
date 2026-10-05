@@ -219,6 +219,7 @@ async def open_runtime(monkeypatch):
     async def close_socket():
         pass
     source = await runtime.open_input("room", {"id": "speaker"}, 1, 24000, close_socket)
+    source.opened_at -= 5  # Tests feed faster than real time; the clock bound has its own test.
     return runtime, source, provider, rooms
 
 
@@ -261,7 +262,8 @@ async def test_failed_media_reset_still_fences_input_and_clears_pcm(monkeypatch,
 
 
 async def utterance(runtime, source):
-    for index in range(55):
+    # 0.6 s of speech is a short fragment: only a long (1.5 s) pause ends it.
+    for index in range(30 + 80):
         value = b"\xe8\x03" if index < 30 else b"\0\0"
         await runtime.feed(source, {
             "type": "frame", "sample_rate": 24000, "generation": 1,
@@ -911,5 +913,56 @@ async def test_captions_are_translated_with_the_preceding_utterances_as_context(
             ("u1a", ("u0a", "u0b")), ("u1b", ("u0a", "u0b", "u1a")),
             ("u2a", ("u0b", "u1a", "u1b")), ("u2b", ("u1a", "u1b", "u2a")),
         ])
+    finally:
+        await runtime.close()
+
+
+def test_utterance_segmentation_waits_for_enough_speech_or_a_long_pause():
+    from app.rooms.runtime import (
+        LONG_SILENCE_SAMPLES, MAX_CHUNK_SAMPLES, MIN_UTTERANCE_SPEECH_SAMPLES, SILENCE_SAMPLES, utterance_ends,
+    )
+
+    enough = MIN_UTTERANCE_SPEECH_SAMPLES
+    assert not utterance_ends(int(24000 * 0.45), enough, enough * 2)  # A breath no longer cuts a sentence.
+    assert utterance_ends(SILENCE_SAMPLES, enough, enough * 2)
+    assert not utterance_ends(SILENCE_SAMPLES, enough - 1, enough * 2)  # A short fragment keeps growing...
+    assert utterance_ends(LONG_SILENCE_SAMPLES, 1, enough)  # ...until a long pause.
+    assert utterance_ends(0, enough, MAX_CHUNK_SAMPLES)  # The chunk bound always cuts.
+
+
+async def feed_pattern(runtime, source, pattern):
+    """Feed (voiced, seconds) runs as 20 ms frames."""
+    index = source.expected_sequence
+    for voiced, seconds in pattern:
+        for _ in range(round(seconds * 50)):
+            await runtime.feed(source, {
+                "type": "frame", "sample_rate": 24000, "generation": 1,
+                "sample_count": 480, "sequence": index, "start_sample": index * 480,
+                "pcm": base64.b64encode((b"\xe8\x03" if voiced else b"\0\0") * 480).decode(),
+            })
+            index += 1
+
+
+@pytest.mark.asyncio
+async def test_short_fragments_separated_by_breaths_form_one_utterance(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    source.opened_at -= 30
+    lengths = []
+
+    async def transcribe(pcm, rate):
+        lengths.append(len(pcm) // 2 / 24000)
+        return [TimedSpan(0, len(pcm) // 2, "en", "sentence")]
+
+    provider.transcribe = transcribe
+    try:
+        # Three 0.6 s fragments with 0.8 s breaths form one utterance; it ends at the
+        # first 0.75 s pause once it holds 1.5 s of speech.
+        await feed_pattern(runtime, source, [(True, 0.6), (False, 0.8)] * 3 + [(False, 1.0)])
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert len(lengths) == 1 and lengths[0] == pytest.approx(0.6 * 3 + 0.8 * 2 + 0.75, abs=0.1)
+        # 2 s of speech then a 0.8 s pause ends right away.
+        await feed_pattern(runtime, source, [(True, 2.0), (False, 0.8)])
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert len(lengths) == 2 and lengths[1] == pytest.approx(2.0 + 0.75, abs=0.3)
     finally:
         await runtime.close()
