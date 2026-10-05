@@ -8,10 +8,16 @@ import gc
 import hashlib
 import io
 import json
+import os
+import select
+import signal
+import subprocess
 import sys
+import time
 import weakref
 import wave
 from dataclasses import FrozenInstanceError, replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -389,6 +395,7 @@ async def test_native_start_uses_actual_join_stream_token_contract_and_no_autosu
         listener = load.Listener(config, receipt(), client, tone_expectations(config.rooms), room_factory=FakeRoom)
         assert await listener.start("fixture-event", "private-join", transport) == "owned-participant"
         assert listener.room.options.auto_subscribe is False
+        assert listener.room.options.rtc_config.continual_gathering_policy == rtc.ContinualGatheringPolicy.GATHER_ONCE
         assert captured[0][0].endswith("/api/rooms/room-a/stream?role=audience&language=en")
         assert captured[0][1]["origin"] == config.base_url
         assert captured[0][1]["additional_headers"]["Cookie"] == "parro_audience_session=private-session"
@@ -494,9 +501,12 @@ class FakeSource:
     async def prepare(self):
         assert not self.owner.listeners  # reset-causing invitation before audience sockets
 
-    async def start(self):
+    async def start(self, on_claim):
         assert len(self.owner.listeners) == 6
         self.claim = {"source_generation": 1}
+        await on_claim(self.room_id, 1)
+        assert all(listener.receipt.generation == 1 for listener in self.owner.listeners
+                   if listener.receipt.room_id == self.room_id)
         self.started_at = self.clock()
         self.owner.sources.append(self)
 
@@ -537,11 +547,12 @@ async def test_failed_or_cancelled_partial_listener_reclaims_session_and_preserv
         monkeypatch.setattr(load.asyncio, "sleep", clock.sleep)
         report, code = await load.run_load(config, transport=transport, listener_factory=FakeListener,
                                          source_factory=FakeSource, clock=clock, rss=lambda: 1024)
-        assert code == 1 and report["failures"]
-        assert len(report["receipts"]) == 1 and report["receipts"][0]["closed"]
+        assert code == 1 and report["failures"] == ["partial_join_failed" if isinstance(failure, load.LoadError) else "cancelled"]
+        # A ramp stage starts concurrently; every created client stays owned.
+        assert len(report["receipts"]) == 6 and all(row["closed"] for row in report["receipts"])
         assert transport.closed and not transport.sources
         cleanup = next(body for path, body in transport.requests if path == "/api/load-test/cleanup")
-        assert cleanup["participant_ids"] == ["participant-0"]
+        assert cleanup["participant_ids"] == sorted(f"participant-{index}" for index in range(6))
 
 
 @pytest.mark.asyncio
@@ -1253,3 +1264,70 @@ async def test_direct_live_config_without_snapshot_rejected_before_client(config
     monkeypatch.setattr(load, "Transport", lambda *args: pytest.fail("no activity without pinned fixture"))
     with pytest.raises(load.LoadError, match="approved_live_snapshot_required"):
         await load.run_load(replace(config, provider_mode="live", provider_call_budget=6000))
+
+
+def test_worker_fleet_protocol_handshake_generation_closing_and_bounded_exit(config):
+    async def scenario():
+        fleet = load.WorkerFleet(replace(config, listeners_per_worker=1))
+        await fleet.spawn()
+        await fleet.set_generation("room", 2)
+        assert await fleet.closing([]) == []
+        telemetry = fleet.telemetry()
+        errors, unraisable = await load.close_fleet(fleet)
+        return telemetry, errors, unraisable, fleet.workers[0]
+
+    telemetry, errors, unraisable, worker = asyncio.run(scenario())
+    assert telemetry["workers"] == 1 and telemetry["lost_before_exit"] == 0
+    assert errors == [] and unraisable == []
+    assert worker.process.returncode == 0 and worker.lost_before_exit is False
+
+
+def test_lost_worker_fails_its_listeners_with_explicit_code(config):
+    async def scenario():
+        fleet = load.WorkerFleet(replace(config, listeners_per_worker=1))
+        await fleet.spawn()
+        receipt = load.Receipt(0, "room", "ko")
+        proxy = load.RemoteListener(fleet, receipt)
+        fleet.workers[0].proxies[0] = proxy
+        fleet.workers[0].process.kill()
+        await fleet.workers[0].reader
+        with pytest.raises(load.LoadError, match="listener_worker_exited"):
+            await fleet.workers[0].request({"op": "closing"}, 1)
+        errors, _ = await load.close_fleet(fleet)
+        return receipt, errors
+
+    receipt, errors = asyncio.run(scenario())
+    assert receipt.failure == "listener_worker_exited"
+    assert errors == ["listener_worker_exit_nonzero"]
+
+
+def test_reparented_worker_exits_even_while_its_stdin_stays_open():
+    stdin_read, stdin_write = os.pipe()  # This test keeps the write end open: no stdin EOF.
+    stdout_read, stdout_write = os.pipe()  # EOF here means the worker process is gone.
+    launcher = (
+        "import os, subprocess, sys; stdin, stdout = map(int, sys.argv[1:]); "
+        "p = subprocess.Popen([sys.executable, '-m', 'tests.load.room_load', '--worker'], stdin=stdin, "
+        "stdout=stdout, stderr=subprocess.DEVNULL, pass_fds=(stdin, stdout), "
+        "env={**os.environ, 'PARRO_LOAD_WORKER_PARENT': str(os.getpid())}); print(p.pid)"
+    )
+    try:
+        launched = subprocess.run(
+            [sys.executable, "-c", launcher, str(stdin_read), str(stdout_write)],
+            cwd=Path(load.__file__).resolve().parents[2], pass_fds=(stdin_read, stdout_write),
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+        pid = int(launched.stdout)
+        os.close(stdout_write)
+        stdout_write = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([stdout_read], [], [], max(0., deadline - time.monotonic()))
+            if ready and os.read(stdout_read, 65536) == b"":
+                break
+        else:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail("reparented worker kept running")
+    finally:
+        for fd in (stdin_read, stdin_write, stdout_read, stdout_write):
+            if fd is not None:
+                os.close(fd)

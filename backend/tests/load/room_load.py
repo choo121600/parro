@@ -138,6 +138,7 @@ class Config:
     provider_call_budget: int = 0
     fixture: AudioFixture | None = field(default=None, repr=False)
     ca_file: str | None = None
+    listeners_per_worker: int = 25
 
     @property
     def source_budget_required(self):
@@ -150,7 +151,7 @@ class Config:
 
 def validate_config(*, run: bool, base_url: str, rooms, listeners_per_room=150,
                     duration_seconds=1800, provider_mode="mock", warmup_seconds=30,
-                    drain_seconds=30, rss_limit_mb=2048, receipt_window_seconds=20,
+                    drain_seconds=30, rss_limit_mb=2048, receipt_window_seconds=20, listeners_per_worker=25,
                     environment: Mapping[str, str] | None = None) -> Config:
     env = os.environ if environment is None else environment
     if not run:
@@ -165,7 +166,8 @@ def validate_config(*, run: bool, base_url: str, rooms, listeners_per_room=150,
         raise LoadError("remote_https_authorization_required")
     values = {"listeners": (listeners_per_room, 1, 150), "duration": (duration_seconds, 1, 1800),
               "warmup": (warmup_seconds, 1, 240), "drain": (drain_seconds, 1, 120),
-              "rss": (rss_limit_mb, 64, 8192), "receipt_window": (receipt_window_seconds, 5, 60)}
+              "rss": (rss_limit_mb, 64, 8192), "receipt_window": (receipt_window_seconds, 5, 60),
+              "listeners_per_worker": (listeners_per_worker, 1, 30)}
     for name, (value, minimum, maximum) in values.items():
         if type(value) is not int or not minimum <= value <= maximum:
             raise LoadError(f"invalid_{name}_bound")
@@ -202,7 +204,7 @@ def validate_config(*, run: bool, base_url: str, rooms, listeners_per_room=150,
         raise LoadError("invalid_ca_file")
     return Config(target, room_ids, listeners_per_room, duration_seconds, provider_mode,
                   run_id, media, username, password, warmup_seconds, drain_seconds,
-                  rss_limit_mb, receipt_window_seconds, budget, fixture, ca_file)
+                  rss_limit_mb, receipt_window_seconds, budget, fixture, ca_file, listeners_per_worker)
 
 
 def snapshot_fixture(path: str, approved_sha256: str) -> AudioFixture:
@@ -598,8 +600,13 @@ class Listener:
                                ("track_subscription_failed", failed), ("disconnected", failed)):
             self.room.on(name, callback)
             self.handlers.append((name, callback))
+        # The SDK default (GATHER_CONTINUALLY) keeps re-gathering ICE candidates
+        # on every host interface for each Room; on multi-interface hosts this
+        # grows ~200 sockets per receiver until the process stalls at OPEN_MAX.
         self.connect_task = asyncio.create_task(self.room.connect(
-            token["url"], token["token"], rtc.RoomOptions(auto_subscribe=False, connect_timeout=15)))
+            token["url"], token["token"], rtc.RoomOptions(
+                auto_subscribe=False, connect_timeout=15,
+                rtc_config=rtc.RtcConfiguration(continual_gathering_policy=rtc.ContinualGatheringPolicy.GATHER_ONCE))))
         try:
             await asyncio.wait_for(asyncio.shield(self.connect_task), timeout=20)
         except (asyncio.CancelledError, TimeoutError):
@@ -820,10 +827,12 @@ class Source:
         view = await self.client.post("/api/speaker/exchange", {"secret": invitation["secret"]})
         self.client.role, self.client.csrf = "speaker", view["csrf_token"]
 
-    async def start(self):
+    async def start(self, on_claim):
+        """Publish the claimed generation to every receiver before any audio exists."""
         if self.invite_id is None:
             await self.prepare()
         self.claim = await self.client.post(f"/api/rooms/{self.room_id}/source/claim", {})
+        await on_claim(self.room_id, self.claim["source_generation"])
         self.started_at = self.clock()
         self.ws = await self.transport.socket(self.client, f"/api/rooms/{self.room_id}/audio-input")
         await self.ws.send(json.dumps({"type": "hello", "csrf_token": self.client.csrf,
@@ -912,10 +921,409 @@ def ramp_stages(count):
     return sorted(set(min(count, stage) for stage in (30, 75, 150)))
 
 
-async def _run_load(config: Config, *, transport=None, listener_factory=Listener, source_factory=Source,
+class LocalFleet:
+    """In-process listeners (offline contracts only)."""
+
+    def __init__(self, factory):
+        self.factory = factory
+
+    def listener(self, config, receipt, transport, tones, clock):
+        return self.factory(config, receipt, transport.client(), tones, clock=clock)
+
+    async def set_generation(self, room, generation):
+        return None
+
+    async def closing(self, listeners):
+        for listener in listeners:
+            listener.closing = True
+        return []
+
+    def telemetry(self):
+        return None
+
+
+# The SDK fans every decoded audio frame out to every AudioStream subscriber in
+# the process under the GIL; one process holds only ~30 receivers before native
+# callbacks starve. Shard receivers across bounded worker processes instead.
+WORKER_LINE_LIMIT = 16 * 1024 * 1024
+WORKER_SNAPSHOT_SECONDS = .5
+WORKER_REQUEST_SECONDS = 30
+WORKER_CLOSE_SECONDS = 150
+WORKER_EXIT_SECONDS = 60
+MIRRORED_RECEIPT_FIELDS = ("pcm_bytes", "positive_frames", "identities", "captions", "timelines", "last_caption",
+                           "last_timeline", "output_end", "source_end", "last_media_at", "last_identity_at",
+                           "last_caption_at", "selected_tracks", "peak_selected_tracks", "reconnects", "gaps",
+                           "duplicates", "out_of_order", "failure", "identity_failure", "closed", "connected_seconds")
+
+
+def receipt_snapshot(receipt, final=False):
+    snapshot = {name: getattr(receipt, name) for name in MIRRORED_RECEIPT_FIELDS}
+    if final:
+        snapshot.update(wire=receipt.wire, server_intervals=receipt.server_intervals.report())
+    return snapshot
+
+
+class ReportedIntervals:
+    def __init__(self, report):
+        self.value = report
+
+    def report(self):
+        return self.value
+
+
+class RemoteListener:
+    """Coordinator mirror of one worker-owned native receiver + caption socket.
+
+    Worker receipts are pushed every WORKER_SNAPSHOT_SECONDS; time fields share
+    the host-wide monotonic clock. A recorded failure is sticky.
+    """
+
+    def __init__(self, fleet, receipt):
+        self.fleet, self.receipt = fleet, receipt
+        self.worker = None
+        self.participant_id = None
+        self.closing = False
+
+    def fail(self, code):
+        if not self.closing and self.receipt.failure is None:
+            self.receipt.failure = code
+
+    def apply(self, snapshot):
+        for name, value in snapshot.items():
+            if name == "server_intervals":
+                self.receipt.server_intervals = ReportedIntervals(value)
+            elif name != "failure" or self.receipt.failure is None:
+                setattr(self.receipt, name, value)
+
+    async def start(self, event, token, transport):
+        self.worker = await self.fleet.assign(self)
+        reply = await self.worker.request({"op": "start", "id": self.receipt.client_id, "room_id": self.receipt.room_id,
+                                           "language": self.receipt.language, "event_id": event, "join_token": token}, None)
+        participant = reply.get("participant_id")
+        self.participant_id = participant if isinstance(participant, str) and participant else None
+        if reply.get("error"):
+            raise LoadError(reply["error"])
+        return self.participant_id
+
+    async def sample_wire(self):
+        if self.worker is not None:
+            self.apply((await self.worker.request({"op": "wire", "id": self.receipt.client_id}, WORKER_REQUEST_SECONDS))["receipt"])
+
+    async def close(self):
+        self.closing = True
+        if self.worker is None:
+            self.receipt.closed = True
+            return []
+        try:
+            reply = await self.worker.request({"op": "close", "id": self.receipt.client_id}, WORKER_CLOSE_SECONDS)
+        except LoadError as error:
+            return [str(error)]
+        self.participant_id = self.participant_id or reply["participant_id"]
+        self.apply(reply["receipt"])
+        return reply["errors"]
+
+
+class Worker:
+    def __init__(self, process):
+        self.process = process
+        self.pending = {}
+        self.proxies = {}
+        self.requests = 0
+        self.rss = 0
+        self.max_lag = 0.
+        self.lost = None
+        self.exit_requested = False
+        self.lost_before_exit = False
+        self.reader = asyncio.create_task(self.read())
+
+    async def read(self):
+        code = "listener_worker_exited"
+        try:
+            while line := await self.process.stdout.readline():
+                message = json.loads(line)
+                if message["op"] == "snapshot":
+                    self.rss, self.max_lag = message["rss"], max(self.max_lag, message["lag"])
+                    for client_id, snapshot in message["receipts"].items():
+                        self.proxies[int(client_id)].apply(snapshot)
+                elif message["op"] == "fatal":
+                    for proxy in self.proxies.values():
+                        proxy.fail(message["error"])
+                else:
+                    future = self.pending.pop(message["request"], None)
+                    if future is not None and not future.done():
+                        future.set_result(message)
+        except Exception:
+            code = "listener_worker_protocol_failed"
+        self.lost = code
+        self.lost_before_exit = not self.exit_requested
+        for proxy in self.proxies.values():
+            proxy.fail(code)
+        for future in self.pending.values():
+            if not future.done():
+                future.set_exception(LoadError(code))
+        self.pending.clear()
+
+    async def request(self, message, timeout):
+        if self.lost:
+            raise LoadError(self.lost)
+        self.requests += 1
+        request = self.requests
+        future = asyncio.get_running_loop().create_future()
+        self.pending[request] = future
+        try:
+            self.process.stdin.write(json.dumps({**message, "request": request}).encode() + b"\n")
+            await self.process.stdin.drain()
+            return await asyncio.wait_for(future, timeout)
+        except TimeoutError:
+            raise LoadError(f"listener_worker_{message['op']}_timeout") from None
+        except (ConnectionError, BrokenPipeError):
+            raise LoadError("listener_worker_exited") from None
+        finally:
+            self.pending.pop(request, None)
+
+
+class WorkerFleet:
+    def __init__(self, config):
+        self.config = config
+        self.per_worker = config.listeners_per_worker
+        self.workers = []
+        self.assigned = 0
+        self.lock = asyncio.Lock()
+        self.tones = None
+
+    def listener(self, config, receipt, transport, tones, clock):
+        self.tones = tones
+        return RemoteListener(self, receipt)
+
+    async def assign(self, proxy):
+        async with self.lock:
+            index = self.assigned // self.per_worker
+            self.assigned += 1
+            while len(self.workers) <= index:
+                await self.spawn()
+        worker = self.workers[index]
+        worker.proxies[proxy.receipt.client_id] = proxy
+        return worker
+
+    async def spawn(self):
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("PARRO_LOAD_ADMIN_")}
+        environment["PARRO_LOAD_WORKER_PARENT"] = str(os.getpid())
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "tests.load.room_load", "--worker", cwd=Path(__file__).resolve().parents[2],
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, env=environment, limit=WORKER_LINE_LIMIT)
+        worker = Worker(process)
+        self.workers.append(worker)  # owned before the handshake can fail
+        settings = {name: getattr(self.config, name) for name in (
+            "base_url", "rooms", "listeners_per_room", "duration_seconds", "provider_mode", "run_id", "media_url",
+            "warmup_seconds", "drain_seconds", "rss_limit_mb", "receipt_window_seconds", "provider_call_budget",
+            "ca_file", "listeners_per_worker")}
+        await worker.request({"op": "init", "config": settings, "tones": self.tones}, WORKER_REQUEST_SECONDS)
+
+    async def set_generation(self, room, generation):
+        await asyncio.gather(*(worker.request({"op": "generation", "room_id": room, "generation": generation},
+                                              WORKER_REQUEST_SECONDS) for worker in self.workers))
+
+    async def closing(self, listeners):
+        for listener in listeners:
+            listener.closing = True
+        results = await asyncio.gather(*(worker.request({"op": "closing"}, WORKER_REQUEST_SECONDS)
+                                         for worker in self.workers), return_exceptions=True)
+        return [str(result) if isinstance(result, LoadError) else "listener_worker_closing_failed"
+                for result in results if isinstance(result, BaseException)]
+
+    def max_rss(self):
+        return max((worker.rss for worker in self.workers), default=0)
+
+    def telemetry(self):
+        return {"workers": len(self.workers), "listeners_per_worker": self.per_worker,
+                "rss_bytes_total": sum(worker.rss for worker in self.workers), "rss_bytes_max": self.max_rss(),
+                "max_event_loop_lag_seconds": max((worker.max_lag for worker in self.workers), default=0.),
+                "lost_before_exit": sum(worker.lost_before_exit for worker in self.workers)}
+
+    async def close(self):
+        """Stop every worker within a bound; a stuck worker is killed and reported."""
+        async def stop(worker):
+            errors, unraisable = [], []
+            worker.exit_requested = True
+            try:
+                reply = await worker.request({"op": "exit"}, WORKER_EXIT_SECONDS)
+                errors.extend(reply["errors"])
+                unraisable.extend(reply["unraisable"])
+            except LoadError as error:
+                if worker.lost is None:
+                    errors.append(str(error))
+            try:
+                worker.process.stdin.close()
+            except Exception:
+                errors.append("listener_worker_stdin_close")
+            try:
+                await asyncio.wait_for(worker.process.wait(), WORKER_EXIT_SECONDS)
+                if worker.process.returncode != 0:
+                    errors.append("listener_worker_exit_nonzero")
+            except TimeoutError:
+                errors.append("listener_worker_killed")
+                worker.process.kill()
+                await worker.process.wait()
+            await worker.reader
+            return errors, unraisable
+        results = await asyncio.gather(*(stop(worker) for worker in self.workers))
+        return [error for errors, _ in results for error in errors], [kind for _, kinds in results for kind in kinds]
+
+
+async def close_fleet(fleet):
+    result, cancelled = await drain_owned_task(asyncio.create_task(fleet.close()))
+    if cancelled:
+        raise asyncio.CancelledError
+    if isinstance(result, BaseException):
+        return ["listener_fleet_close_unexpected_failure"], []
+    return result
+
+
+async def worker_main_async():
+    """One worker: line-delimited JSON requests on stdin, replies/snapshots on stdout.
+
+    stdout is reserved for the protocol (stray prints go to stderr). EOF on
+    stdin, a broken stdout pipe or a changed parent PID (coordinator gone)
+    closes every owned receiver before exiting.
+    """
+    original_hook = sys.unraisablehook
+    observed = []
+
+    def observe(event):
+        if len(observed) < 64:
+            observed.append(type(event.exc_value).__name__)
+        original_hook(event)
+
+    sys.unraisablehook = observe
+    output = os.fdopen(os.dup(1), "wb", buffering=0)
+    os.dup2(2, 1)
+
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=WORKER_LINE_LIMIT)
+    # Passed by the spawning coordinator: os.getppid() at startup would race a
+    # coordinator that already died.
+    parent = int(os.environ["PARRO_LOAD_WORKER_PARENT"])
+
+    def send(message):
+        if reader.at_eof():
+            return
+        try:
+            output.write(json.dumps(message, ensure_ascii=False).encode() + b"\n")
+        except BrokenPipeError:
+            reader.feed_eof()  # Coordinator gone: stop reading and clean up.
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    config = transport = tones = None
+    listeners, starts, tasks = {}, {}, set()
+    start_lock = asyncio.Lock()
+
+    async def start(message):
+        receipt = Receipt(message["id"], message["room_id"], message["language"])
+        listener = listeners[receipt.client_id] = Listener(config, receipt, transport.client(), tones)
+        try:
+            async with start_lock:  # one native connect at a time per worker
+                await listener.start(message["event_id"], message["join_token"], transport)
+            return {"participant_id": listener.participant_id}
+        except Exception as error:
+            return {"participant_id": listener.participant_id,
+                    "error": str(error) if isinstance(error, LoadError) else f"listener_start_{type(error).__name__}"}
+
+    async def close(message):
+        await asyncio.gather(starts[message["id"]], return_exceptions=True)
+        listener = listeners[message["id"]]
+        listener.closing = True
+        errors = await listener.close()
+        return {"errors": errors, "participant_id": listener.participant_id,
+                "receipt": receipt_snapshot(listener.receipt, final=True)}
+
+    async def wire(message):
+        listener = listeners[message["id"]]
+        await listener.sample_wire()
+        return {"receipt": receipt_snapshot(listener.receipt, final=True)}
+
+    async def handle(message, operation):
+        reply = await operation(message)
+        send({"op": "reply", "request": message["request"], **reply})
+
+    async def publish():
+        while True:
+            before = loop.time()
+            await asyncio.sleep(WORKER_SNAPSHOT_SECONDS)
+            if os.getppid() != parent:
+                reader.feed_eof()  # Reparented: the coordinator died without closing stdin.
+                return
+            lag = max(0., loop.time() - before - WORKER_SNAPSHOT_SECONDS)
+            if lag > 5:
+                send({"op": "fatal", "error": "generator_event_loop_watchdog_exceeded"})
+            send({"op": "snapshot", "rss": rss_bytes(), "lag": lag,
+                  "receipts": {listener.receipt.client_id: receipt_snapshot(listener.receipt) for listener in listeners.values()}})
+
+    publisher = asyncio.create_task(publish())
+    exit_request = None
+    try:
+        while line := await reader.readline():
+            message = json.loads(line)
+            operation = message["op"]
+            if operation == "init":
+                config = Config(**{**message["config"], "rooms": tuple(message["config"]["rooms"])}, username="", password="")
+                transport, tones = Transport(config), message["tones"]
+                send({"op": "reply", "request": message["request"]})
+            elif operation == "generation":
+                for listener in listeners.values():
+                    if listener.receipt.room_id == message["room_id"]:
+                        listener.receipt.generation = message["generation"]
+                send({"op": "reply", "request": message["request"]})
+            elif operation == "closing":
+                for listener in listeners.values():
+                    listener.closing = True
+                send({"op": "reply", "request": message["request"]})
+            elif operation == "exit":
+                exit_request = message["request"]
+                break
+            else:
+                task = asyncio.create_task(handle(message, {"start": start, "close": close, "wire": wire}[operation]))
+                if operation == "start":
+                    starts[message["id"]] = task
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+    finally:
+        errors = []
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for listener in listeners.values():
+            if listener.room is not None or listener.ws is not None:
+                listener.closing = True
+                errors.append("listener_unclosed_at_worker_exit")
+                errors.extend(await listener.close())
+        if transport is not None:
+            errors.extend(await transport.close())
+        publisher.cancel()
+        await asyncio.gather(publisher, return_exceptions=True)
+        listeners.clear()
+        starts.clear()
+        await asyncio.sleep(0)
+        gc.collect()
+        await asyncio.sleep(0)
+        gc.collect()
+        sys.unraisablehook = original_hook
+        if exit_request is not None:
+            send({"op": "reply", "request": exit_request, "errors": errors, "unraisable": observed})
+        output.close()
+
+
+def worker_main():
+    asyncio.run(worker_main_async())
+    return 0
+
+
+LISTENER_SETUP_SECONDS = 300
+
+
+async def _run_load(config: Config, *, transport=None, listener_factory=None, fleet=None, source_factory=Source,
                    clock=time.monotonic, rss=rss_bytes):
     if config.provider_mode == "live" and not isinstance(config.fixture, AudioFixture):
         raise LoadError("approved_live_snapshot_required")
+    if (fleet is None) == (listener_factory is None):
+        raise LoadError("exactly_one_listener_fleet_required")
+    fleet = fleet or LocalFleet(listener_factory)
     transport = transport or Transport(config)
     admin = transport.client()
     listeners, sources, participants = [], [], []
@@ -943,7 +1351,8 @@ async def _run_load(config: Config, *, transport=None, listener_factory=Listener
         peak_receivers, peak_tracks = max(peak_receivers, current_receivers), max(peak_tracks, tracks)
         telemetry = await admin.get("/api/load-test/telemetry")
         samples.append({"elapsed_seconds": now - started, "validated_receivers": current_receivers,
-                        "selected_tracks": tracks, "generator_peak_rss_bytes": rss(), "server": telemetry})
+                        "selected_tracks": tracks, "generator_peak_rss_bytes": rss(),
+                        "generator_workers": fleet.telemetry(), "server": telemetry})
         provider = telemetry.get("provider", {})
         if provider.get("provider_upstream_requests", 0) > config.provider_call_budget or provider.get("provider_upstream_rejected", 0):
             raise LoadError("upstream_request_budget_exceeded")
@@ -977,31 +1386,53 @@ async def _run_load(config: Config, *, transport=None, listener_factory=Listener
             source = source_factory(config, room, admin, transport, identity, clock=clock)
             sources.append(source)
             await source.prepare()
+        async def start_listener(listener):
+            before = clock()
+            participant = await listener.start(event["id"], token, transport)
+            connection_intervals.add(clock() - before)
+            return participant
+
+        # Setup is one hard wall-clock budget: a stalled native connect fails the
+        # run explicitly instead of blocking the ramp; the fleet still owns and
+        # later reclaims every client created so far.
+        setup_deadline = asyncio.get_running_loop().time() + LISTENER_SETUP_SECONDS
         previous = 0
         for stage in ramp_stages(config.listeners_per_room):
+            batch = []
             for index in range(previous, stage):
                 for room in config.rooms:
                     receipt = Receipt(len(listeners), room, "en" if index % 2 == 0 else "ko")
-                    listener = listener_factory(config, receipt, transport.client(), identity.get("tone_expectations_hz"), clock=clock)
+                    listener = fleet.listener(config, receipt, transport, identity.get("tone_expectations_hz"), clock)
                     listeners.append(listener)  # own even a partially started client
-                    before = clock()
-                    if before - started >= 300:
-                        raise LoadError("listener_setup_watchdog_exceeded")
-                    participants.append(await listener.start(event["id"], token, transport))
-                    connection_intervals.add(clock() - before)
-                resource_guard(config, rss(), 0)
+                    batch.append(listener)
+            if clock() - started >= LISTENER_SETUP_SECONDS:
+                raise LoadError("listener_setup_watchdog_exceeded")
+            try:
+                async with asyncio.timeout_at(setup_deadline):
+                    results = await asyncio.gather(*(start_listener(listener) for listener in batch),
+                                                   return_exceptions=True)
+            except TimeoutError:
+                raise LoadError("listener_setup_watchdog_exceeded") from None
+            participants.extend(result for result in results if isinstance(result, str))
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            resource_guard(config, rss(), 0)
             previous = stage
             samples.append({"elapsed_seconds": clock() - started, "phase": "listener_join_ramp",
                             "joined_native_clients": len(listeners), "listeners_per_room": stage,
                             "media_receipts_validated": False})
+        async def claimed(room, generation):
+            for listener in listeners:
+                if listener.receipt.room_id == room:
+                    listener.receipt.generation = generation
+            await fleet.set_generation(room, generation)
+
         # Sources are claimed only after every listener's RTC + caption join.
         for source in sources:
             if sources[0].started_at is not None and clock() - sources[0].started_at >= config.warmup_seconds:
                 raise LoadError("source_setup_exceeds_warmup_budget")
-            await source.start()
-            for listener in listeners:
-                if listener.receipt.room_id == source.room_id:
-                    listener.receipt.generation = source.claim["source_generation"]
+            await source.start(claimed)
         warmup_end = sources[0].started_at + config.warmup_seconds
         while True:
             await sample()
@@ -1054,8 +1485,7 @@ async def _run_load(config: Config, *, transport=None, listener_factory=Listener
             if failures:
                 await asyncio.gather(*(listener.sample_wire() for listener in listeners), return_exceptions=True)
             # Stop receiving before generation reset; preserve any earlier failure.
-            for listener in listeners:
-                listener.closing = True
+            cleanup_errors.extend(await fleet.closing(listeners))
             for category, resources in (("source", sources), ("listener", listeners)):
                 results = await asyncio.gather(*(item.close() for item in resources), return_exceptions=True)
                 for result in results:
@@ -1131,8 +1561,21 @@ async def run_load(config: Config, **kwargs):
         original_hook(event)
 
     sys.unraisablehook = observe
+    fleet = None
+    if "listener_factory" not in kwargs and "fleet" not in kwargs:
+        # Native receivers live in worker processes; this process owns no RTC.
+        fleet = kwargs["fleet"] = WorkerFleet(config)
+        kwargs.setdefault("rss", lambda: max(rss_bytes(), fleet.max_rss()))
     try:
-        report, code = await _run_load(config, **kwargs)
+        try:
+            report, code = await _run_load(config, **kwargs)
+        except BaseException as primary:
+            if fleet is not None:
+                errors, _ = await close_fleet(fleet)
+                if errors:
+                    primary.add_note("listener fleet cleanup failures: " + ", ".join(errors))
+            raise
+        fleet_errors, worker_unraisable = await close_fleet(fleet) if fleet is not None else ([], [])
         # Let completed SDK callbacks/tasks release their frames, then collect
         # cycles before the SDK's interpreter-shutdown global finalizer runs.
         await asyncio.sleep(0)
@@ -1140,7 +1583,16 @@ async def run_load(config: Config, **kwargs):
         await asyncio.sleep(0)
         gc.collect()
         report["native_finalization"] = {"explicit_collection": True, "unraisable_exception_types": observed,
+                                          "worker_unraisable_exception_types": worker_unraisable,
                                           "scope": "observed during run and pre-report collection, not future interpreter shutdown"}
+        if fleet is not None:
+            report["listener_workers"] = fleet.telemetry()
+        if fleet_errors:
+            report["cleanup_failures"].extend(fleet_errors)
+            report["success"], code = False, 1
+        if worker_unraisable:
+            report["cleanup_failures"].append("worker_native_unraisable_finalization")
+            report["success"], code = False, 1
         if observed:
             report["cleanup_failures"].append("native_unraisable_finalization")
             report["success"], code = False, 1
@@ -1161,6 +1613,7 @@ def parser():
     result.add_argument("--drain-seconds", type=int, default=30)
     result.add_argument("--rss-limit-mb", type=int, default=2048)
     result.add_argument("--receipt-window-seconds", type=int, default=20)
+    result.add_argument("--listeners-per-worker", type=int, default=25)
     return result
 
 
@@ -1180,4 +1633,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(worker_main() if sys.argv[1:] == ["--worker"] else main())
