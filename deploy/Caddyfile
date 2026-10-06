@@ -44,6 +44,12 @@
 	}
 }
 
+# Caddy only obtains and renews the TURN certificate here; LiveKit serves TURN itself.
+# deploy/sync-turn-cert.sh copies it into PARRO_TURN_CERT_DIRECTORY.
+{$PARRO_TURN_DOMAIN} {
+	respond 404
+}
+
 {$PARRO_MEDIA_DOMAIN} {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"

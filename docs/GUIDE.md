@@ -198,7 +198,8 @@ chmod 600 .env.production
 ### 5.4 인증서
 
 - **웹/미디어(Caddy)**: ACME 자동 발급. 이를 위해 공인 **80 또는 443**이 해당 리스너로 포워딩되어야 합니다. 43080/43443만 열면 ACME가 동작하지 않습니다. 포워딩이 불가하면 호스트 80/443에 직접 바인딩하고 두 공개 출처를 함께 수정합니다.
-- **TURN**: Caddy 인증서가 자동으로 TURN에 쓰이지 않습니다. `PARRO_TURN_CERT_DIRECTORY`에 TURN 도메인용 `fullchain.pem`, `privkey.pem`을 두고 보호하며, 갱신 후 LiveKit을 재시작합니다.
+- **TURN**: Caddy가 `PARRO_TURN_DOMAIN` 인증서도 발급·갱신하지만(이 도메인은 404만 응답) LiveKit은 Caddy 저장소를 읽지 않습니다. 첫 기동 뒤 `sh deploy/sync-turn-cert.sh`로 `PARRO_TURN_CERT_DIRECTORY`(미리 만든 700 디렉터리)에 `fullchain.pem`, `privkey.pem`을 복사하고 LiveKit을 재시작합니다. 첫 복사 전에는 LiveKit이 인증서가 없어 재시작을 반복하는 것이 정상입니다. 갱신을 따라가도록 매일 cron으로 실행합니다(바뀌었을 때만 LiveKit 재시작). 예: `17 4 * * * cd ~/parro && sh deploy/sync-turn-cert.sh`.
+- 세 도메인은 서로 달라야 합니다(같으면 백엔드가 기동을 거부).
 
 ### 5.5 배포 순서
 

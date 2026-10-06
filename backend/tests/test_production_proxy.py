@@ -310,7 +310,8 @@ def _run_production_proxy_probe(tmp_path: Path, environment: dict[str, str]) -> 
     caddy_config.write_text("\n".join(lines) + "\n", encoding="utf-8")
     proxy_env = tmp_path / "proxy.env"
     proxy_env.write_text(
-        f"PARRO_APP_DOMAIN={_APP_DOMAIN}\nPARRO_MEDIA_DOMAIN={_MEDIA_DOMAIN}\nACME_EMAIL={_ACME_EMAIL}\n",
+        f"PARRO_APP_DOMAIN={_APP_DOMAIN}\nPARRO_MEDIA_DOMAIN={_MEDIA_DOMAIN}\n"
+        f"PARRO_TURN_DOMAIN={environment['PARRO_TURN_DOMAIN']}\nACME_EMAIL={_ACME_EMAIL}\n",
         encoding="utf-8",
     )
     proxy_env.chmod(0o600)

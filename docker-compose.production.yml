@@ -51,6 +51,7 @@ services:
     environment:
       PARRO_APP_DOMAIN: ${PARRO_APP_DOMAIN:?PARRO_APP_DOMAIN is required}
       PARRO_MEDIA_DOMAIN: ${PARRO_MEDIA_DOMAIN:?PARRO_MEDIA_DOMAIN is required}
+      PARRO_TURN_DOMAIN: ${PARRO_TURN_DOMAIN:?PARRO_TURN_DOMAIN is required}
       ACME_EMAIL: ${ACME_EMAIL:?ACME_EMAIL is required}
     ports:
       - "${PARRO_HTTP_PORT:-43080}:80/tcp"
