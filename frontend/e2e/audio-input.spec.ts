@@ -105,6 +105,7 @@ test("browser audio input reaches the room, respects owner and control lifecycle
   // Chromium's fake device plays a periodic tone; the waveform must register it as sound.
   await expect(speaker.getByRole("img", { name: "마이크 입력 파형" })).toBeVisible();
   await expect(speaker.getByTestId("mic-hearing")).toHaveAttribute("data-hearing", "sound", { timeout: 10_000 });
+  await speaker.waitForTimeout(4000);
   await speaker.screenshot({ path: "test-results/speaker-mic-waveform.png", fullPage: true });
   await expect.poll(() => capturedTrackStates(speaker)).toEqual(["live"]);
   let state = await readRoomState(page.request, roomId);
