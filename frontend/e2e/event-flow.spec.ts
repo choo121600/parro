@@ -32,27 +32,27 @@ test("three-room event survives refresh, questions stay isolated, invites revoke
   const audienceContext = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const audience = await audienceContext.newPage();
   await audience.goto(`/audience/?event=${event.join_token}`);
-  await expect(audience.getByLabel(/첫 질문의 닉네임/)).toHaveCount(0);
+  await expect(audience.getByLabel("닉네임", { exact: true })).toHaveCount(0);
   await audience.getByRole("button", { name: /^Talk 1/ }).click();
   await audience.getByRole("button", { name: "한국어 Korean · 한국어" }).click();
-  await audience.getByLabel(/첫 질문의 닉네임/).fill("모바일 참가자");
+  await audience.getByLabel("닉네임", { exact: true }).fill("모바일 참가자");
   for (const room of event.rooms) {
     await audience.getByRole("button", { name: new RegExp(`^${room.title}`) }).click();
-    await audience.getByLabel("질문 · Question", { exact: true }).fill(`[E2E] ${room.title} 세션은 언제 시작하나요?`);
-    await audience.getByRole("button", { name: "질문 보내기 / Send question" }).click();
-    await expect(audience.getByText("질문을 전송했습니다.", { exact: false })).toBeVisible();
+    await audience.getByLabel("질문", { exact: true }).fill(`[E2E] ${room.title} 세션은 언제 시작하나요?`);
+    await audience.getByRole("button", { name: "질문 보내기" }).click();
+    await expect(audience.getByText("질문을 보냈습니다.", { exact: false })).toBeVisible();
     await page.getByRole("button", { name: new RegExp(`^${room.title}`) }).click();
     await expect(page.locator(".question-card")).toHaveCount(1);
     await expect(page.locator(".question-card")).toContainText(`[E2E] ${room.title}`);
     await expect(page.locator(".question-card")).toContainText("번역 없음");
   }
-  await expect(audience.getByText("통역 기능이 아직 설정되지 않았습니다. / Interpretation is not configured yet.", { exact: true })).toBeVisible();
+  await expect(audience.getByText("통역 기능이 아직 설정되지 않았습니다.", { exact: true })).toBeVisible();
   expect(await audience.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await audience.screenshot({ path: "test-results/audience-mobile-stage1.png", fullPage: true });
   await audience.reload();
   await expect(audience.getByRole("heading", { name: /airflow asia meetup browser test · Workshop/ })).toBeVisible();
-  await audience.getByLabel("표시 언어 / Language", { exact: true }).selectOption("en");
-  await expect(audience.getByLabel("표시 언어 / Language", { exact: true })).toHaveValue("en");
+  await audience.getByLabel("자막 언어", { exact: true }).selectOption("en");
+  await expect(audience.getByLabel("Caption language", { exact: true })).toHaveValue("en");
 
   const invitationResponse = page.waitForResponse((r) => r.url().endsWith("/speaker-invites") && r.request().method() === "POST");
   await page.getByRole("button", { name: "초대 링크 발급" }).click();
@@ -88,15 +88,15 @@ test("room count is configurable and network failure preserves question text", a
   const audience = await context.newPage();
   await audience.goto(`/audience/?event=${event.join_token}&room=${event.rooms[0].id}`);
   await audience.getByRole("button", { name: "한국어 Korean · 한국어" }).click();
-  await audience.getByLabel(/첫 질문의 닉네임/).fill("Retry participant");
-  await audience.getByLabel("질문 · Question", { exact: true }).fill("Retry must not lose this question");
+  await audience.getByLabel("닉네임", { exact: true }).fill("Retry participant");
+  await audience.getByLabel("질문", { exact: true }).fill("Retry must not lose this question");
   await audience.route("**/api/rooms/*/questions", (route) => route.abort("failed"));
-  await audience.getByRole("button", { name: "질문 보내기 / Send question" }).click();
+  await audience.getByRole("button", { name: "질문 보내기" }).click();
   await expect(audience.getByRole("alert")).toBeVisible();
-  await expect(audience.getByLabel("질문 · Question", { exact: true })).toHaveValue("Retry must not lose this question");
+  await expect(audience.getByLabel("질문", { exact: true })).toHaveValue("Retry must not lose this question");
   await audience.unroute("**/api/rooms/*/questions");
-  await audience.getByRole("button", { name: "질문 보내기 / Send question" }).click();
-  await expect(audience.getByText("질문을 전송했습니다.", { exact: false })).toBeVisible();
+  await audience.getByRole("button", { name: "질문 보내기" }).click();
+  await expect(audience.getByText("질문을 보냈습니다.", { exact: false })).toBeVisible();
   await page.getByRole("button", { name: /^Main/ }).click();
   await expect(page.locator(".question-card")).toHaveCount(1);
   await context.close();
@@ -136,7 +136,7 @@ test("organizer turns audience questions off and the joined audience follows liv
   const audience = await context.newPage();
   await audience.goto(`/audience/?event=${event.join_token}&room=${event.rooms[0].id}`);
   await audience.getByRole("button", { name: "한국어 Korean · 한국어" }).click();
-  const questionBox = audience.getByLabel("질문 · Question", { exact: true });
+  const questionBox = audience.getByLabel("질문", { exact: true });
   await expect(questionBox).toBeVisible();
 
   await questions.uncheck();
@@ -151,7 +151,7 @@ test("organizer turns audience questions off and the joined audience follows liv
   await expect(page.getByLabel("질문 받기")).not.toBeChecked();
 
   await page.getByLabel("질문 받기").check();
-  await expect(audience.getByLabel("질문 · Question", { exact: true })).toBeVisible({ timeout: 10_000 });
+  await expect(audience.getByLabel("질문", { exact: true })).toBeVisible({ timeout: 10_000 });
   await context.close();
 });
 
@@ -198,14 +198,14 @@ test("features turned off are absent from the audience and speaker pages", async
 
   await page.goto("/audience/?event=off&room=room-1");
   const audio = page.locator('section[aria-label="실시간 자막과 통역 상태"]');
-  await expect(audio.getByRole("log", { name: "실시간 자막 / Live captions" })).toContainText("통역이 시작되면");
+  await expect(audio.getByRole("log", { name: "실시간 자막" })).toContainText("통역이 시작되면");
   await expect(page.getByRole("heading", { name: "Captions only · Main" })).toBeVisible();
   await expect(page.getByText(/듣기|Listen|Playback/)).toHaveCount(0);
   await expect(page.getByText(/질문|Question/)).toHaveCount(0);
-  await expect(page.getByLabel("표시 언어 / Language", { exact: true })).toHaveValue("ko");
+  await expect(page.getByLabel("자막 언어", { exact: true })).toHaveValue("ko");
 
   await page.goto("/speaker/");
-  await expect(page.getByRole("button", { name: "마이크 연결 / Connect microphone" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "마이크 연결", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Main" })).toBeVisible();
   await expect(page.getByText(/질문|Question/)).toHaveCount(0);
   expect(requested.filter((path) => path.endsWith("/questions"))).toEqual([]);

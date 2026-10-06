@@ -18,7 +18,8 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   timeout: 30_000,
-  use: { baseURL: "http://127.0.0.1:44173", trace: "retain-on-failure" },
+  // Speaker controls follow the browser language; the suite reads them in Korean.
+  use: { baseURL: "http://127.0.0.1:44173", trace: "retain-on-failure", locale: "ko-KR" },
   webServer: [
     {
       command: "uv run uvicorn app.main:app --host 127.0.0.1 --port 44800",

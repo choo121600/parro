@@ -280,5 +280,14 @@ h3 { margin: 0; font-size: 1rem; letter-spacing: -.025em; }
 .caption-panel:fullscreen .caption-text { font-size: calc(clamp(2rem, 4.2vw, 4rem) * var(--caption-scale, 1)); color: #fff; }
 .caption-panel:fullscreen .caption-original { font-size: calc(clamp(1.1rem, 2vw, 1.8rem) * var(--caption-scale, 1)); color: #9fb1ab; }
 .caption-panel:fullscreen .caption-placeholder { font-size: clamp(1.4rem, 2.6vw, 2.4rem); color: #9fb1ab; }
-.audio-option { padding: 12px 14px; border: 1px dashed var(--line); border-radius: 12px; }
-.audio-option-title { margin: 0 0 4px; font-weight: 700; color: var(--ink-soft); }
+.caption-tools { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-left: auto; }
+.speaker-controls { margin-bottom: 14px; }
+.speaker-status { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 10px 0 0; font-size: .9rem; color: var(--ink-soft); }
+.speaker-status .status-on { color: var(--brand); font-weight: 700; }
+.speaker-status .status-on::before { content: "● "; }
+.speaker-status .status-bad { color: #b42318; font-weight: 700; }
+.listen-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.mic-meter { margin-top: 10px; }
+.mic-waveform { display: block; width: 100%; height: 64px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.mic-hint { margin: 6px 0 0; font-size: .85rem; color: var(--ink-soft); }
+.mic-hint-silent { color: #b42318; font-weight: 700; }

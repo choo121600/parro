@@ -91,16 +91,21 @@ test("browser audio input reaches the room, respects owner and control lifecycle
   const speaker = await speakerContext.newPage();
   await speaker.goto(`${WEB_ORIGIN}/speaker/#invite=${encodeURIComponent(invite.secret)}`);
   const speakerAudio = speaker.locator('section[aria-label="실시간 자막과 통역 상태"]');
-  await expect(speaker.getByRole("button", { name: "마이크 연결 / Connect microphone" })).toBeVisible();
-  await expect(speakerAudio.getByRole("button", { name: "통역 시작 / Start interpretation" })).toHaveCount(0);
-  await expect(speakerAudio.getByRole("button", { name: "통역 정지 / Stop interpretation" })).toHaveCount(0);
-  await speaker.getByRole("button", { name: "마이크 연결 / Connect microphone" }).click();
+  await expect(speaker.getByRole("button", { name: "마이크 연결", exact: true })).toBeVisible();
+  await expect(speakerAudio.getByRole("button", { name: "통역 시작", exact: true })).toHaveCount(0);
+  await expect(speakerAudio.getByRole("button", { name: "통역 정지", exact: true })).toHaveCount(0);
+  await speaker.getByRole("button", { name: "마이크 연결", exact: true }).click();
+  await expect(speaker.getByRole("button", { name: "마이크 끄기", exact: true })).toBeVisible();
 
   await expect.poll(async () => {
     const state = await readRoomState(page.request, roomId);
     return state.input_connected && state.input_samples > 0 && state.source_ready && !state.running;
   }, { timeout: 20_000 }).toBe(true);
-  await expect(speaker.getByText("마이크 / Microphone: ready", { exact: true })).toBeVisible();
+  await expect(speaker.getByText("마이크 연결됨", { exact: true })).toBeVisible();
+  // Chromium's fake device plays a periodic tone; the waveform must register it as sound.
+  await expect(speaker.getByRole("img", { name: "마이크 입력 파형" })).toBeVisible();
+  await expect(speaker.getByTestId("mic-hearing")).toHaveAttribute("data-hearing", "sound", { timeout: 10_000 });
+  await speaker.screenshot({ path: "test-results/speaker-mic-waveform.png", fullPage: true });
   await expect.poll(() => capturedTrackStates(speaker)).toEqual(["live"]);
   let state = await readRoomState(page.request, roomId);
   expect(state.audio_supported).toBe(true);
@@ -113,12 +118,12 @@ test("browser audio input reaches the room, respects owner and control lifecycle
   // A second page shares the speaker session, but must not replace its active mic socket/source.
   const secondSpeaker = await speakerContext.newPage();
   await secondSpeaker.goto(`${WEB_ORIGIN}/speaker/`);
-  await expect(secondSpeaker.getByRole("button", { name: "마이크 연결 / Connect microphone" })).toBeVisible();
+  await expect(secondSpeaker.getByRole("button", { name: "마이크 연결", exact: true })).toBeVisible();
   const firstOwner = state.source_owner_id;
   const firstGeneration = state.source_generation;
   const priorSamples = state.input_samples;
-  await secondSpeaker.getByRole("button", { name: "마이크 연결 / Connect microphone" }).click();
-  await expect(secondSpeaker.getByText("마이크 / Microphone: error", { exact: true })).toBeVisible({ timeout: 25_000 });
+  await secondSpeaker.getByRole("button", { name: "마이크 연결", exact: true }).click();
+  await expect(secondSpeaker.getByText("마이크를 연결하지 못했습니다. 다시 시도해 주세요.", { exact: true })).toBeVisible({ timeout: 25_000 });
   await expect.poll(async () => {
     const retained = await readRoomState(page.request, roomId);
     return retained.input_connected && retained.input_samples > priorSamples && !retained.running
@@ -138,8 +143,9 @@ test("browser audio input reaches the room, respects owner and control lifecycle
   await expect(organizerAudio.getByRole("button", { name: "통역 시작 / Start interpretation" })).toBeVisible();
   await organizerAudio.getByRole("button", { name: "발표자에게 제어 위임" }).click();
   await expect(organizerAudio.getByRole("button", { name: "제어권 회수" })).toBeVisible();
-  await expect(speakerAudio.getByRole("button", { name: "통역 시작 / Start interpretation" })).toBeVisible();
-  await expect(speakerAudio.getByRole("button", { name: "통역 정지 / Stop interpretation" })).toBeVisible();
+  await expect(speakerAudio.getByRole("button", { name: "통역 시작", exact: true })).toBeVisible();
+  // One button at a time: stop replaces start once interpretation runs.
+  await expect(speakerAudio.getByRole("button", { name: "통역 정지", exact: true })).toHaveCount(0);
   await expect.poll(async () => {
     const delegated = await readRoomState(page.request, roomId);
     return delegated.control_holder === "speaker" && !delegated.running
@@ -152,8 +158,8 @@ test("browser audio input reaches the room, respects owner and control lifecycle
     return reclaimed.control_holder === "admin" && !reclaimed.running
       && reclaimed.input_connected && reclaimed.source_ready;
   }).toBe(true);
-  await expect(speakerAudio.getByRole("button", { name: "통역 시작 / Start interpretation" })).toHaveCount(0);
-  await expect(speakerAudio.getByRole("button", { name: "통역 정지 / Stop interpretation" })).toHaveCount(0);
+  await expect(speakerAudio.getByRole("button", { name: "통역 시작", exact: true })).toHaveCount(0);
+  await expect(speakerAudio.getByRole("button", { name: "통역 정지", exact: true })).toHaveCount(0);
   state = await readRoomState(page.request, roomId);
   expect(state.running).toBe(false);
   expect(state.input_connected).toBe(true);
@@ -184,8 +190,8 @@ test("browser audio input reaches the room, respects owner and control lifecycle
   expect((await reloadContext.cookies(WEB_ORIGIN)).some((cookie) => cookie.name === "parro_admin_session")).toBe(false);
   const reloadSpeaker = await reloadContext.newPage();
   await reloadSpeaker.goto(`${WEB_ORIGIN}/speaker/#invite=${encodeURIComponent(replacementInvite.secret)}`);
-  await expect(reloadSpeaker.getByRole("button", { name: "마이크 연결 / Connect microphone" })).toBeVisible();
-  await reloadSpeaker.getByRole("button", { name: "마이크 연결 / Connect microphone" }).click();
+  await expect(reloadSpeaker.getByRole("button", { name: "마이크 연결", exact: true })).toBeVisible();
+  await reloadSpeaker.getByRole("button", { name: "마이크 연결", exact: true }).click();
   await expect.poll(async () => {
     const connected = await readRoomState(page.request, roomId);
     return connected.input_connected && connected.input_samples > 0 && connected.source_ready && !connected.running;
@@ -196,7 +202,7 @@ test("browser audio input reaches the room, respects owner and control lifecycle
   await expect.poll(() => capturedTrackStates(reloadSpeaker)).toEqual(["live"]);
 
   await reloadSpeaker.reload();
-  await expect(reloadSpeaker.getByRole("button", { name: "마이크 연결 / Connect microphone" })).toBeVisible();
+  await expect(reloadSpeaker.getByRole("button", { name: "마이크 연결", exact: true })).toBeVisible();
   await expect.poll(async () => {
     const unloaded = await readRoomState(page.request, roomId);
     return !unloaded.input_connected && !unloaded.source_ready && !unloaded.running;

@@ -87,7 +87,7 @@ function microphoneSocketUrl(roomId: string): string {
 /** Start the browser PCM capture and stream it to the room's owner-only input socket. */
 export async function startMicrophone(
   options: StartMicrophoneOptions,
-): Promise<{ stop: () => Promise<void> }> {
+): Promise<{ stop: () => Promise<void>; analyser: AnalyserNode }> {
   if (options.signal?.aborted) {
     throw abortError();
   }
@@ -389,6 +389,10 @@ export async function startMicrophone(
     });
     silenceGain = context.createGain();
     silenceGain.gain.value = 0;
+    // A tap on the captured signal so the speaker can see that the microphone picks up sound.
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(analyser);
     source.connect(worklet);
     worklet.connect(silenceGain);
     silenceGain.connect(context.destination);
@@ -445,7 +449,7 @@ export async function startMicrophone(
       throw abortError();
     }
     void connectToServer();
-    return { stop: () => finish("stopped") };
+    return { stop: () => finish("stopped"), analyser };
   } catch (error) {
     if (!stopped) {
       const name = isObject(error) && typeof error.name === "string" ? error.name : "";

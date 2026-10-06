@@ -30,7 +30,7 @@ test("in-progress draft is faint and replaced by the confirmed caption", async (
   const generation = state.source_generation;
   send({ type: "state", snapshot: { ...state, running: true, audio_supported: true, input_connected: true } });
 
-  const log = audience.getByRole("log", { name: "실시간 자막 / Live captions" });
+  const log = audience.getByRole("log", { name: "실시간 자막" });
   const draft = audience.getByTestId("caption-draft");
   send({ type: "caption_draft", room_id: roomId, generation, utterance: 0, original_text: "Today we are going", text: null });
   await expect(draft).toHaveText("Today we are going");
@@ -92,7 +92,7 @@ test("subtitle view keeps the newest lines, history and caption size persist", a
   const generation = state.source_generation;
   send({ type: "state", snapshot: { ...state, running: true, audio_supported: true, input_connected: true } });
 
-  const log = audience.getByRole("log", { name: "실시간 자막 / Live captions" });
+  const log = audience.getByRole("log", { name: "실시간 자막" });
   const lines = log.locator(".caption-line .caption-text");
   for (let index = 0; index < 5; index += 1) {
     send({ type: "caption", room_id: roomId, generation, sequence: index, utterance: index, text: `문장 ${index}`,
@@ -104,7 +104,7 @@ test("subtitle view keeps the newest lines, history and caption size persist", a
   send({ type: "caption", room_id: roomId, generation, sequence: 6, utterance: 5, text: "끝입니다.", original_text: "that's it.", source_language: "en", confirmed: true });
   await expect(lines).toHaveText(["문장 3", "문장 4", "그리고 끝입니다."]);
 
-  const history = audience.getByRole("button", { name: "이전 자막 / History" });
+  const history = audience.getByRole("button", { name: "이전 자막" });
   await history.click();
   await expect(history).toHaveAttribute("aria-pressed", "true");
   await expect(lines).toHaveText(["문장 0", "문장 1", "문장 2", "문장 3", "문장 4", "그리고 끝입니다."]);
@@ -113,8 +113,8 @@ test("subtitle view keeps the newest lines, history and caption size persist", a
 
   const size = async () => Number.parseFloat(await lines.first().evaluate((node) => getComputedStyle(node).fontSize));
   const before = await size();
-  await audience.getByRole("button", { name: "자막 크게 / Larger captions" }).click();
-  await audience.getByRole("button", { name: "자막 크게 / Larger captions" }).click();
+  await audience.getByRole("button", { name: "자막 크게" }).click();
+  await audience.getByRole("button", { name: "자막 크게" }).click();
   await expect(audience.getByTestId("caption-scale")).toHaveText("145%");
   expect(await size()).toBeCloseTo(before * 1.45, 0);
 
@@ -124,7 +124,7 @@ test("subtitle view keeps the newest lines, history and caption size persist", a
   await connected;  // The joined session reopens the room directly.
   await expect(audience.getByTestId("caption-scale")).toHaveText("145%");
 
-  await audience.getByRole("button", { name: "전체 화면 / Full screen" }).click();
+  await audience.getByRole("button", { name: "전체 화면" }).click();
   await expect.poll(() => audience.evaluate(() => document.fullscreenElement?.className ?? "")).toContain("caption-panel");
   await audience.screenshot({ path: "test-results/subtitle-view.png" });
   await context.close();

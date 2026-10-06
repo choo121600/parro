@@ -1,25 +1,29 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, ApiError, type Question, type SessionInfo, type SpeakerRoomInfo } from "../../shared/api";
+import { api, ApiError, type Language, type Question, type SessionInfo, type SpeakerRoomInfo } from "../../shared/api";
 import { RoomAudio } from "../../shared/RoomAudio";
 import "../../shared/styles.css";
 
+// The speaker page follows the browser language; the audience chooses theirs.
+const UI: Language = navigator.language.toLowerCase().startsWith("ko") ? "ko" : "en";
+const t = (ko: string, en: string) => UI === "ko" ? ko : en;
+
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.status === 401 || error.status === 403) return "초대가 유효하지 않거나 발표자 세션이 만료되었습니다. 운영자에게 새 초대를 요청해 주세요.";
-    if (error.status === 429) return "요청이 잠시 제한되었습니다. 잠시 후 다시 시도해 주세요.";
+    if (error.status === 401 || error.status === 403) return t("초대가 유효하지 않거나 발표자 세션이 만료되었습니다. 운영자에게 새 초대를 요청해 주세요.", "This invitation is invalid or the speaker session expired. Ask the organizer for a new invitation.");
+    if (error.status === 429) return t("요청이 잠시 제한되었습니다. 잠시 후 다시 시도해 주세요.", "Too many requests. Try again shortly.");
     return error.message;
   }
-  return error instanceof Error ? error.message : "요청을 완료하지 못했습니다.";
+  return error instanceof Error ? error.message : t("요청을 완료하지 못했습니다.", "The request could not be completed.");
 }
 
 function translationLabel(status: Question["translation_status"]): string {
   const labels: Record<Question["translation_status"], string> = {
-    pending: "번역 대기",
-    complete: "번역 완료",
-    failed: "번역 실패",
-    unavailable: "번역 없음",
-    legacy: "기존 질문",
+    pending: t("번역 중", "Translating"),
+    complete: t("번역 완료", "Translated"),
+    failed: t("번역 실패", "Translation failed"),
+    unavailable: t("번역 없음", "No translation"),
+    legacy: t("기존 질문", "Earlier question"),
   };
   return labels[status];
 }
@@ -67,7 +71,7 @@ function App() {
         if (controller.signal.aborted) return;
         if (!current.authenticated) {
           setSession(current);
-          setSessionError(secret ? "초대로 발표자 세션을 만들지 못했습니다. 초대 링크를 확인해 주세요." : "유효한 발표자 세션이 없습니다. 운영자에게 발표자 초대를 요청해 주세요.");
+          setSessionError(secret ? t("초대로 발표자 세션을 만들지 못했습니다. 초대 링크를 확인해 주세요.", "Could not open a speaker session from this invitation. Check the link.") : t("유효한 발표자 세션이 없습니다. 운영자에게 발표자 초대를 요청해 주세요.", "No valid speaker session. Ask the organizer for a speaker invitation."));
           return;
         }
         if (secret) history.replaceState(null, "", `${location.pathname}${location.search}`);
@@ -156,22 +160,22 @@ function App() {
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">발표자 화면 · Speaker</p></div></div>
+        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">{t("발표자", "Speaker")}</p></div></div>
       </header>
 
-      {sessionLoading && <div className="card loading-state" role="status"><span className="loading-dot" />발표자 세션 확인 중…</div>}
-      {sessionError && !sessionLoading && <section className="card"><div className="notice error" role="alert">{sessionError}</div><p className="muted small context-footnote">공유받은 초대 링크를 다시 열거나 운영자에게 새 초대를 요청하세요.</p></section>}
+      {sessionLoading && <div className="card loading-state" role="status"><span className="loading-dot" />{t("발표자 세션 확인 중…", "Checking speaker session…")}</div>}
+      {sessionError && !sessionLoading && <section className="card"><div className="notice error" role="alert">{sessionError}</div><p className="muted small context-footnote">{t("공유받은 초대 링크를 다시 열거나 운영자에게 새 초대를 요청하세요.", "Open the invitation link again or ask the organizer for a new one.")}</p></section>}
 
       {session?.authenticated && <div className="stack">
         {roomContext ? <section className="page-intro"><p className="eyebrow">{roomContext.event.name}</p><h1>{roomContext.room.title}</h1></section>
-          : contextError ? <p className="notice error" role="alert">방 정보를 불러오지 못했습니다: {contextError}</p>
-          : <div className="card loading-state" role="status"><span className="loading-dot" />방 정보 불러오는 중…</div>}
-        {roomContext && <RoomAudio key={roomContext.room.id} roomId={roomContext.room.id} role="speaker" session={session} onState={(state) => setQuestionsEnabled(state.questions_enabled)} />}
+          : contextError ? <p className="notice error" role="alert">{t("방 정보를 불러오지 못했습니다", "Could not load the room")}: {contextError}</p>
+          : <div className="card loading-state" role="status"><span className="loading-dot" />{t("방 정보 불러오는 중…", "Loading room…")}</div>}
+        {roomContext && <RoomAudio key={roomContext.room.id} roomId={roomContext.room.id} role="speaker" session={session} uiLanguage={UI} onState={(state) => setQuestionsEnabled(state.questions_enabled)} />}
 
         {roomContext && questionsEnabled && <section className="card" aria-labelledby="questions-title">
-          <div className="card-head"><div><h2 id="questions-title">참가자 질문</h2></div></div>
-          {questionsError && <p className="notice error" role="alert">질문을 불러오지 못했습니다: {questionsError}</p>}
-          {questionsLoading && questions.length === 0 ? <div className="loading-state" role="status"><span className="loading-dot" />질문 불러오는 중…</div> : visibleQuestions.length === 0 ? <div className="empty-state"><p>참가자가 질문을 보내면 여기에 표시됩니다.</p></div> : <ul className="question-list">{visibleQuestions.map((question) => <li className="question-card" key={question.id}><div className="question-topline"><div className="question-copy"><strong>{question.nickname || "익명 참가자"}</strong>{question.translation_status === "pending" || question.translation_status === "failed" ? <div className="question-meta"><span className={`status-pill ${translationTone(question.translation_status)}`}>{translationLabel(question.translation_status)}</span></div> : null}</div></div><p className="question-text">{question.source_text || "질문 내용이 없습니다."}</p>{question.translated_text && <p className="question-translation">{question.translated_text}</p>}</li>)}</ul>}
+          <div className="card-head"><div><h2 id="questions-title">{t("참가자 질문", "Audience questions")}</h2></div></div>
+          {questionsError && <p className="notice error" role="alert">{t("질문을 불러오지 못했습니다", "Could not load questions")}: {questionsError}</p>}
+          {questionsLoading && questions.length === 0 ? <div className="loading-state" role="status"><span className="loading-dot" />{t("질문 불러오는 중…", "Loading questions…")}</div> : visibleQuestions.length === 0 ? <div className="empty-state"><p>{t("참가자가 질문을 보내면 여기에 표시됩니다.", "Audience questions appear here.")}</p></div> : <ul className="question-list">{visibleQuestions.map((question) => <li className="question-card" key={question.id}><div className="question-topline"><div className="question-copy"><strong>{question.nickname || t("익명 참가자", "Anonymous")}</strong>{question.translation_status === "pending" || question.translation_status === "failed" ? <div className="question-meta"><span className={`status-pill ${translationTone(question.translation_status)}`}>{translationLabel(question.translation_status)}</span></div> : null}</div></div><p className="question-text">{question.source_text || t("질문 내용이 없습니다.", "No question text.")}</p>{question.translated_text && <p className="question-translation">{question.translated_text}</p>}</li>)}</ul>}
         </section>}
       </div>}
     </main>

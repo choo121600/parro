@@ -81,6 +81,7 @@ export default defineConfig({
   use: {
     baseURL: webOrigin,
     browserName: "chromium",
+    locale: "ko-KR",
     launchOptions: { args: ["--autoplay-policy=no-user-gesture-required"] },
     trace: "retain-on-failure",
   },

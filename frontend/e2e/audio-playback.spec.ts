@@ -292,16 +292,16 @@ test("audience receives only the selected room and language from local LiveKit R
     await expect(audience.getByRole("heading", { name: /Isolated RTC playback probe · RTC Room A/ })).toBeVisible();
     const audio = audience.locator('section[aria-label="실시간 자막과 통역 상태"]');
     await expect(audio.getByRole("button", { name: "통역 시작 / Start interpretation" })).toHaveCount(0);
-    await expect(audio.getByRole("log", { name: "실시간 자막 / Live captions" })).toContainText("통역이 시작되면");
-    await expect(audio.getByRole("button", { name: "듣기 / Listen · 재생 허용" })).toBeEnabled();
+    await expect(audio.getByRole("log", { name: "실시간 자막" })).toContainText("통역이 시작되면");
+    await expect(audio.getByRole("button", { name: "🔊 음성으로 듣기" })).toBeEnabled();
     const firstPeerCount = (await peerSnapshots(audience)).length;
     const firstTokenResponse = audience.waitForResponse((response) =>
       response.url().endsWith(`/rooms/${roomA!.id}/media-token`) && response.request().method() === "POST");
-    await audio.getByRole("button", { name: "듣기 / Listen · 재생 허용" }).click();
+    await audio.getByRole("button", { name: "🔊 음성으로 듣기" }).click();
     const firstToken = await (await firstTokenResponse).json() as { room_id: string; url: string };
     expect(firstToken.room_id).toBe(roomA!.id);
     expect(firstToken.url).toBe(LIVEKIT_URL);
-    await expect(audio.getByText("재생 / Playback: playing", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(audio.getByText("듣는 중 · 이어폰을 권장합니다", { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(audience.locator("audio")).toHaveCount(1);
     await expect.poll(async () => (await peerSnapshots(audience)).length).toBeGreaterThan(firstPeerCount);
     await beginToneAnalysis(audience);
@@ -309,18 +309,18 @@ test("audience receives only the selected room and language from local LiveKit R
     const koreanPeerIndex = (await peerSnapshots(audience)).length - 1;
 
     await closeToneAnalysis(audience);
-    await audience.getByLabel("표시 언어 / Language", { exact: true }).selectOption("en");
+    await audience.getByLabel("자막 언어", { exact: true }).selectOption("en");
     await expect(audience.getByRole("heading", { name: /Isolated RTC playback probe · RTC Room A/ })).toBeVisible();
     await expect(audience.locator("audio")).toHaveCount(0);
     await expect.poll(async () => (await peerSnapshots(audience))[koreanPeerIndex]?.state).toBe("closed");
 
     const englishTokenResponse = audience.waitForResponse((response) =>
       response.url().endsWith(`/rooms/${roomA!.id}/media-token`) && response.request().method() === "POST");
-    await audio.getByRole("button", { name: "듣기 / Listen · 재생 허용" }).click();
+    await audio.getByRole("button", { name: "🔊 Listen" }).click();
     const englishToken = await (await englishTokenResponse).json() as { room_id: string; url: string };
     expect(englishToken.room_id).toBe(roomA!.id);
     expect(englishToken.url).toBe(LIVEKIT_URL);
-    await expect(audio.getByText("재생 / Playback: playing", { exact: true })).toBeVisible({ timeout: 15_000 });
+    await expect(audio.getByText("Listening · earphones recommended", { exact: true })).toBeVisible({ timeout: 15_000 });
     await expect(audience.locator("audio")).toHaveCount(1);
     await expect.poll(async () => (await peerSnapshots(audience)).length).toBeGreaterThan(koreanPeerIndex + 1);
     const englishPeers = await peerSnapshots(audience);
@@ -337,7 +337,7 @@ test("audience receives only the selected room and language from local LiveKit R
 
     const roomBTokenResponse = audience.waitForResponse((response) =>
       response.url().endsWith(`/rooms/${roomB!.id}/media-token`) && response.request().method() === "POST");
-    await audio.getByRole("button", { name: "듣기 / Listen · 재생 허용" }).click();
+    await audio.getByRole("button", { name: "🔊 Listen" }).click();
     const roomBToken = await (await roomBTokenResponse).json() as { room_id: string; url: string };
     expect(roomBToken.room_id).toBe(roomB!.id);
     expect(roomBToken.url).toBe(LIVEKIT_URL);
@@ -446,35 +446,38 @@ test("listener owner retries initial rejection and terminal disconnect with one 
 
   await page.goto("/audience/?event=lifecycle&room=lifecycle-room");
   const audio = page.locator('section[aria-label="실시간 자막과 통역 상태"]');
-  const listen = audio.getByRole("button", { name: "듣기 / Listen · 재생 허용" });
-  const stop = audio.getByRole("button", { name: "청취 중지 / Stop listening" });
+  const listen = audio.getByRole("button", { name: "🔊 음성으로 듣기" });
+  const stop = audio.getByRole("button", { name: "음성 끄기" });
+  const failed = audio.getByText("음성을 연결하지 못했습니다. 다시 눌러 주세요.", { exact: true });
+  const playing = audio.getByText("듣는 중 · 이어폰을 권장합니다", { exact: true });
   await expect(listen).toBeEnabled();
   await listen.click();
-  await expect(audio.getByText("재생 / Playback: error", { exact: true })).toBeVisible();
-  await expect(stop).toBeDisabled();
+  await expect(failed).toBeVisible();
+  await expect(stop).toHaveCount(0);
   expect(tokens).toBe(1);
 
   await listen.click();
-  await expect(audio.getByText("재생 / Playback: playing", { exact: true })).toBeVisible();
+  await expect(playing).toBeVisible();
   await expect(page.locator("audio")).toHaveCount(1);
   expect(tokens).toBe(2);
   await page.evaluate(() => window.__parroListenerProbe!.disconnect(1));
-  await expect(audio.getByText("재생 / Playback: error", { exact: true })).toBeVisible();
+  await expect(failed).toBeVisible();
   await expect(page.locator("audio")).toHaveCount(0);
-  await expect(stop).toBeDisabled();
+  await expect(stop).toHaveCount(0);
 
   await listen.click();
-  await expect(audio.getByText("재생 / Playback: playing", { exact: true })).toBeVisible();
+  await expect(playing).toBeVisible();
   expect(tokens).toBe(3);
   await page.evaluate(() => window.__parroListenerProbe!.stale(1));
   await expect(page.locator("audio")).toHaveCount(1);
   await expect(stop).toBeEnabled();
-  await expect(audio.getByText("재생 / Playback: playing", { exact: true })).toBeVisible();
+  await expect(playing).toBeVisible();
   const rooms = await page.evaluate(() => window.__parroListenerProbe!.rooms);
   expect(rooms.map((room) => room.token)).toEqual(["fixture-token-1", "fixture-token-2", "fixture-token-3"]);
   expect(rooms.map((room) => room.overlap)).toEqual([0, 0, 0]);
   expect(rooms[2]!.selected).toEqual(["parro-ko"]);
   await stop.click();
   await expect(page.locator("audio")).toHaveCount(0);
-  await expect(audio.getByText("재생 / Playback: stopped", { exact: true })).toBeVisible();
+  await expect(listen).toBeVisible();
+  await expect(audio.getByText("이어폰을 권장합니다", { exact: true })).toBeVisible();
 });

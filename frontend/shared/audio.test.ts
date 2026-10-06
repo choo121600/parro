@@ -146,6 +146,7 @@ class FakeAudioContext {
   });
   createMediaStreamSource = vi.fn(() => new FakeAudioNode());
   createGain = vi.fn(() => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() }));
+  createAnalyser = vi.fn(() => ({ fftSize: 2048, connect: vi.fn(), disconnect: vi.fn() }));
 
   constructor() {
     FakeAudioContext.instances.push(this);
