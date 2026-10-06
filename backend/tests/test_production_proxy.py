@@ -311,7 +311,8 @@ def _run_production_proxy_probe(tmp_path: Path, environment: dict[str, str]) -> 
     proxy_env = tmp_path / "proxy.env"
     proxy_env.write_text(
         f"PARRO_APP_DOMAIN={_APP_DOMAIN}\nPARRO_MEDIA_DOMAIN={_MEDIA_DOMAIN}\n"
-        f"PARRO_TURN_DOMAIN={environment['PARRO_TURN_DOMAIN']}\nACME_EMAIL={_ACME_EMAIL}\n",
+        f"PARRO_TURN_DOMAIN={environment['PARRO_TURN_DOMAIN']}\nACME_EMAIL={_ACME_EMAIL}\n"
+        f"PARRO_PUBLIC_URL={environment['PARRO_PUBLIC_URL']}\n",
         encoding="utf-8",
     )
     proxy_env.chmod(0o600)
@@ -387,6 +388,12 @@ def _run_production_proxy_probe(tmp_path: Path, environment: dict[str, str]) -> 
         assert root.status == 302
         assert root.headers.get("location") == "/organizer/"
         _assert_security_headers(root)
+
+        # The same site reached under another address (here: without the public port) moves to the public URL.
+        other = _curl(path="/speaker/?room=r1", port=port, ca_file=ca_file, temp_dir=tmp_path, label="other-address",
+                      headers=(f"Host: {_APP_DOMAIN}",), secrets=secret_values)
+        assert other.status == 308
+        assert other.headers.get("location") == f"https://{_APP_DOMAIN}:{port}/speaker/?room=r1"
 
         pages = (
             ("/organizer/", "Parro — Organizer / Admin"),

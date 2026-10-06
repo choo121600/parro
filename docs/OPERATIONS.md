@@ -100,6 +100,15 @@ that public DNS, certificates, ICE or mobile playback work.
    challenges still need public port **80 or 443** forwarded to the corresponding
    listener. Without that forwarding, explicitly bind host `80/443` instead and
    update both public origins. Merely opening `43080/43443` does not enable ACME.
+   When another reverse proxy already owns public 443 (for example a shared Nginx
+   on the LAN), give it its own certificate for the app and media domains and
+   forward both to Caddy's HTTPS port (`proxy_pass https://<host>:43443`,
+   `proxy_ssl_server_name on`, WebSocket `Upgrade`/`Connection` headers); forward
+   port 80 for all three domains to Caddy's HTTP port so Caddy keeps renewing the
+   TURN certificate. Then set both public origins without a port. Caddy trusts
+   `X-Forwarded-For` only from private addresses, and redirects requests that
+   reach it under another address (such as the old `:43443` links) to
+   `PARRO_PUBLIC_URL`.
 5. Provide a valid TURN-domain certificate and private key in the configured
    existing directory as `fullchain.pem` and `privkey.pem`. Protect this directory,
    arrange renewal and restart LiveKit after renewal. Caddy's web certificates do

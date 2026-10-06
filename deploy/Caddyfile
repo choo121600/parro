@@ -1,8 +1,17 @@
 {
 	email {$ACME_EMAIL}
+	servers {
+		# A shared reverse proxy on the LAN (e.g. Nginx owning port 443) forwards the visitor's address.
+		trusted_proxies static private_ranges
+	}
 }
 
 {$PARRO_APP_DOMAIN} {
+	# Links using another address of this site (e.g. the direct port behind a shared proxy) move to the
+	# public URL, which is the only origin the API accepts.
+	@other_address expression `"https://" + {http.request.hostport} != "{$PARRO_PUBLIC_URL}"`
+	redir @other_address {$PARRO_PUBLIC_URL}{uri} 308
+
 	encode zstd gzip
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
