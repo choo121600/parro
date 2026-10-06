@@ -372,6 +372,7 @@ test("listener owner retries initial rejection and terminal disconnect with one 
       body = {
         event: { id: "lifecycle", name: "Listener lifecycle", status: "active", join_token: "lifecycle" },
         rooms: [{ id: "lifecycle-room", title: "Lifecycle room", is_live: true }],
+        settings: { audio_enabled: true, questions_enabled: true },
       };
     } else if (path === "/api/me") {
       body = { authenticated: true, setup_required: false, role: "audience", event_id: "lifecycle", chosen_language: "ko", csrf_token: "fixture-csrf" };
@@ -379,7 +380,7 @@ test("listener owner retries initial rejection and terminal disconnect with one 
       body = {
         room_id: "lifecycle-room", control_epoch: 1, control_holder: "admin", holder_id: null,
         source_owner_id: null, source_generation: 1, source_ready: false, running: false,
-        source_is_mine: false, can_control: false, audio_supported: true, input_connected: false,
+        source_is_mine: false, can_control: false, audio_supported: true, audio_enabled: true, questions_enabled: true, input_connected: false,
         input_samples: 0, provider_state: "idle", media_state: "idle", error: null,
       };
     } else if (path.endsWith("/media-token")) {

@@ -31,9 +31,16 @@ export interface RoomInfo {
   is_live: boolean;
 }
 
+/** Audience features an organizer can switch off per event; captions are always on. */
+export interface EventSettings {
+  audio_enabled: boolean;
+  questions_enabled: boolean;
+}
+
 export interface PublicEventInfo {
   event: EventInfo;
   rooms: RoomInfo[];
+  settings: EventSettings;
 }
 
 export interface Question {
@@ -87,6 +94,8 @@ export interface RoomState extends RoomControlState {
   source_is_mine: boolean;
   can_control: boolean;
   audio_supported: boolean;
+  audio_enabled: boolean;
+  questions_enabled: boolean;
   input_connected: boolean;
   input_samples: number;
   provider_state: string;
@@ -320,6 +329,19 @@ export const api = {
       signal,
       csrf: true,
       body: { entries },
+    });
+  },
+
+  getEventSettings(eventId: string, signal?: AbortSignal): Promise<EventSettings> {
+    return request<EventSettings>("GET", `/events/${pathId(eventId)}/settings`, { role: "admin", signal });
+  },
+
+  saveEventSettings(eventId: string, settings: EventSettings, signal?: AbortSignal): Promise<EventSettings> {
+    return request<EventSettings>("POST", `/events/${pathId(eventId)}/settings`, {
+      role: "admin",
+      signal,
+      csrf: true,
+      body: settings,
     });
   },
 

@@ -1029,3 +1029,38 @@ async def test_failed_glossary_lookup_keeps_the_previous_glossary(monkeypatch):
         assert seen == [("Airflow",)]
     finally:
         await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_listening_turned_off_skips_speech_but_keeps_captions_and_follows_changes(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    korean = runtime.hub.subscribe("room", "ko")
+    settings = {"audio_enabled": False, "questions_enabled": True}
+
+    async def room_settings(room):
+        return dict(settings)
+
+    runtime.settings = room_settings
+    synthesized = []
+
+    async def synthesize(text, language):
+        synthesized.append(language)
+        return b"\x01\0" * 4
+
+    provider.synthesize = synthesize
+    try:
+        enqueue_chunks(source, 1)
+        await asyncio.wait_for(source.queue.join(), 2)
+        rows = []
+        while not korean.queue.empty():
+            rows.append(korean.queue.get_nowait())
+        assert [row["text"] for row in rows if row["type"] == "caption"] == ["ko: hello", "안녕"]
+        assert synthesized == [] and source.publisher.published == []
+        assert not any(row["type"] == "gap" for row in rows)  # Off is a setting, not a failure.
+
+        settings["audio_enabled"] = True  # Applies from the next utterance.
+        enqueue_chunks(source, 1)
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert synthesized and source.publisher.published
+    finally:
+        await runtime.close()

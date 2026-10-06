@@ -108,6 +108,12 @@ CREATE TABLE IF NOT EXISTS event_glossaries (
     event_id TEXT PRIMARY KEY REFERENCES events(id),
     entries TEXT NOT NULL DEFAULT '[]'
 );
+-- Per-event audience features (additive); a missing row means both are on.
+CREATE TABLE IF NOT EXISTS event_settings (
+    event_id TEXT PRIMARY KEY REFERENCES events(id),
+    audio_enabled INTEGER NOT NULL DEFAULT 1 CHECK (audio_enabled IN (0, 1)),
+    questions_enabled INTEGER NOT NULL DEFAULT 1 CHECK (questions_enabled IN (0, 1))
+);
 CREATE TABLE IF NOT EXISTS room_command_history (
     room_id TEXT NOT NULL REFERENCES sessions(id),
     control_epoch INTEGER NOT NULL CHECK (control_epoch >= 0),

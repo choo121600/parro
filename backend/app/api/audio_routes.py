@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 from pydantic import Field
 
 from app.api.routes import COOKIES, Input, Language, Role, _actor, _origin, _room, fail
+from app.events import repo
 from app.media.livekit_token import mint_listener_token
 from app.rooms.service import RoomConflictError
 
@@ -59,8 +60,10 @@ async def _call(operation):
 
 async def snapshot(app, room_id: str, actor: dict):
     value = await app.state.rooms.state(room_id, actor["id"])
+    async with app.state.db_lock:
+        settings = await repo.get_room_settings(app.state.db, room_id)
     return {
-        **value, **app.state.audio.status(room_id),
+        **value, **app.state.audio.status(room_id), **settings,
         "source_is_mine": value.get("source_owner_id") == actor["id"],
         "can_control": (actor["role"] == "admin" and value["control_holder"] == "admin")
         or (actor["role"] == "speaker" and value.get("holder_id") == actor["id"]),
@@ -122,6 +125,9 @@ async def command(room_id: str, body: Command, request: Request):
 @router.post("/rooms/{room_id}/media-token")
 async def media_token(room_id: str, request: Request):
     actor = await _access(request, room_id, ("audience",), True)
+    async with request.app.state.db_lock:
+        if not (await repo.get_room_settings(request.app.state.db, room_id))["audio_enabled"]:
+            fail(403, "audio_disabled", "The organizer turned off listening for this event.")
     runtime = request.app.state.audio
     public_url = os.getenv("PARRO_LIVEKIT_PUBLIC_URL")
     if not runtime.supported or not public_url:

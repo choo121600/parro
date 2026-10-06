@@ -189,3 +189,40 @@ def test_admin_saves_event_glossary_for_live_captions(client):
     assert client.get(url, headers=audience).status_code == 403
     assert client.post("/api/events/missing/glossary", headers=admin, json={"entries": []}).status_code == 404
     assert client.post(url, headers=admin, json={"entries": []}).json() == {"entries": []}
+
+
+def test_admin_turns_off_audience_audio_and_questions(client):
+    admin = login(client)
+    event, rooms = create(client, admin)
+    url = f"/api/events/{event['id']}/settings"
+    both_on = {"audio_enabled": True, "questions_enabled": True}
+    assert client.get(url, headers=admin).json() == both_on
+    assert client.get(f"/api/join/{event['join_token']}").json()["settings"] == both_on
+    audience = join(client, event)
+    assert question(client, rooms[0], audience).status_code == 200
+
+    off = {"audio_enabled": False, "questions_enabled": False}
+    assert client.post(url, headers={**admin, "X-CSRF-Token": "wrong"}, json=off).status_code == 403
+    assert client.post(url, headers=audience, json=off).status_code == 403
+    saved = client.post(url, headers=admin, json=off)
+    assert saved.status_code == 200, saved.text
+    assert saved.json() == off
+    assert client.get(url, headers=admin).json() == off
+    assert client.get(f"/api/join/{event['join_token']}").json()["settings"] == off
+
+    # The audience page follows the room state; the server enforces both switches.
+    state = client.get(f"/api/rooms/{rooms[0]['id']}/state", headers=audience).json()
+    assert state["audio_enabled"] is False and state["questions_enabled"] is False
+    rejected = question(client, rooms[0], audience, "request-2", "또 다른 질문")
+    assert rejected.status_code == 403 and rejected.json()["detail"]["code"] == "questions_disabled"
+    token = client.post(f"/api/rooms/{rooms[0]['id']}/media-token", headers=audience, json={})
+    assert token.status_code == 403 and token.json()["detail"]["code"] == "audio_disabled"
+
+    # Settings belong to one event only.
+    other, other_rooms = create(client, admin, ("Other",))
+    assert client.get(f"/api/events/{other['id']}/settings", headers=admin).json() == both_on
+    assert client.post("/api/events/missing/settings", headers=admin, json=off).status_code == 404
+    assert client.post(url, headers=admin, json={"audio_enabled": True}).status_code == 422
+
+    client.post(url, headers=admin, json={"audio_enabled": False, "questions_enabled": True})
+    assert question(client, rooms[0], audience, "request-3", "다시 받나요?").status_code == 200

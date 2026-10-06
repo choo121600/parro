@@ -122,3 +122,33 @@ test("organizer saves the caption glossary and it survives a reload", async ({ p
   await page.reload();
   await expect(page.getByLabel(/한 줄에 하나씩/)).toHaveValue("Airflow\nDAG = 대그");
 });
+
+test("organizer turns audience questions off and the joined audience follows live", async ({ page, browser }) => {
+  await signIn(page);
+  const event = await createEvent(page, "audience settings browser test");
+  const listening = page.getByLabel("음성으로 듣기");
+  const questions = page.getByLabel("질문 받기");
+  await expect(listening).toBeChecked();
+  await expect(questions).toBeChecked();
+
+  const context = await browser.newContext();
+  const audience = await context.newPage();
+  await audience.goto(`/audience/?event=${event.join_token}&room=${event.rooms[0].id}`);
+  await audience.getByRole("button", { name: "한국어 Korean · 한국어" }).click();
+  const questionBox = audience.getByLabel("질문 · Question", { exact: true });
+  await expect(questionBox).toBeVisible();
+
+  await questions.uncheck();
+  await expect(page.getByText("참가자 화면에서 질문 입력이 사라지고", { exact: false })).toBeVisible();
+  await expect(audience.getByRole("heading", { name: /질문 받지 않음/ })).toBeVisible({ timeout: 10_000 });
+  await expect(questionBox).toHaveCount(0);
+
+  await listening.uncheck();
+  await page.reload();
+  await expect(page.getByLabel("음성으로 듣기")).not.toBeChecked();
+  await expect(page.getByLabel("질문 받기")).not.toBeChecked();
+
+  await page.getByLabel("질문 받기").check();
+  await expect(audience.getByLabel("질문 · Question", { exact: true })).toBeVisible({ timeout: 10_000 });
+  await context.close();
+});

@@ -54,6 +54,11 @@ class GlossaryInput(Input):
     entries: list[GlossaryEntry] = Field(max_length=MAX_GLOSSARY_ENTRIES)
 
 
+class EventSettingsInput(Input):
+    audio_enabled: bool
+    questions_enabled: bool
+
+
 class Join(Input):
     join_token: str = Field(min_length=1, max_length=200)
     chosen_language: Language
@@ -231,13 +236,38 @@ async def save_event_glossary(event_id: str, body: GlossaryInput, request: Reque
         return {"entries": await repo.set_glossary(request.app.state.db, event_id, entries)}
 
 
+@router.get("/events/{event_id}/settings")
+async def event_settings(event_id: str, request: Request) -> dict:
+    async with request.app.state.db_lock:
+        await _actor(request, ("admin",))
+        if await repo.get_event(request.app.state.db, event_id) is None:
+            fail(404, "event_not_found", "The event does not exist.")
+        return await repo.get_settings(request.app.state.db, event_id)
+
+
+@router.post("/events/{event_id}/settings")
+async def save_event_settings(event_id: str, body: EventSettingsInput, request: Request) -> dict:
+    """Audiences see the change within one state refresh; audio stops from the next utterance."""
+    async with request.app.state.db_lock:
+        await _actor(request, ("admin",), mutation=True)
+        if await repo.get_event(request.app.state.db, event_id) is None:
+            fail(404, "event_not_found", "The event does not exist.")
+        return await repo.set_settings(
+            request.app.state.db, event_id, audio_enabled=body.audio_enabled, questions_enabled=body.questions_enabled,
+        )
+
+
 @router.get("/join/{token}")
 async def public_event(token: str, request: Request) -> dict:
     async with request.app.state.db_lock:
         value = await repo.get_event_by_join_token(request.app.state.db, token)
         if value is None:
             fail(404, "event_not_found", "This event link is invalid.")
-        return {"event": {**value, "join_token": token}, "rooms": await repo.list_sessions(request.app.state.db, value["id"])}
+        return {
+            "event": {**value, "join_token": token},
+            "rooms": await repo.list_sessions(request.app.state.db, value["id"]),
+            "settings": await repo.get_settings(request.app.state.db, value["id"]),
+        }
 
 
 @router.post("/events/{event_id}/join")
@@ -350,6 +380,8 @@ async def question(room_id: str, body: PostQuestion, request: Request) -> dict:
     async with request.app.state.db_lock:
         actor = await _actor(request, ("audience",), mutation=True)
         await _room(request, room_id, actor)
+        if not (await repo.get_room_settings(request.app.state.db, room_id))["questions_enabled"]:
+            fail(403, "questions_disabled", "The organizer is not taking questions for this event.")
     _limit(request, "question", 1200)
     try:
         return await request.app.state.qna.submit(

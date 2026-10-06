@@ -52,6 +52,8 @@ function App() {
   const [questionError, setQuestionError] = useState("");
   const [ownQuestions, setOwnQuestions] = useState<Record<string, Question[]>>({});
   const [languageNotice, setLanguageNotice] = useState("");
+  // Organizer setting; the live room state keeps it current after loading.
+  const [questionsEnabled, setQuestionsEnabled] = useState(true);
   const activeQuestion = useRef<AbortController | null>(null);
   const requestIds = useRef<Record<string, string>>({});
   const viewGeneration = useRef(0);
@@ -68,6 +70,7 @@ function App() {
       .then(async (data) => {
         if (controller.signal.aborted) return;
         setEventInfo(data);
+        setQuestionsEnabled(data.settings.questions_enabled);
         const matchingRoom = data.rooms.find((room) => room.id === roomParam);
         const nextRoomId = matchingRoom?.id ?? "";
         setRoomId(nextRoomId);
@@ -227,9 +230,11 @@ function App() {
               <div className="card-head"><div><p className="section-kicker">Joined · 입장 완료</p><h2 id="joined-title">{eventInfo.event.name} · {selectedRoom.title}</h2><p>선택 언어 / Language: <strong>{language === "ko" ? "한국어 / Korean" : "English / 영어"}</strong></p></div><span className="status-pill complete">참가 중 · Joined</span></div>
               {languageNotice && <p className="inline-feedback mt-12" role="status">{languageNotice}</p>}
             </section>
-            {session && language && <RoomAudio key={`${selectedRoom.id}:${language}`} roomId={selectedRoom.id} role="audience" session={session} language={language} />}
+            {session && language && <RoomAudio key={`${selectedRoom.id}:${language}`} roomId={selectedRoom.id} role="audience" session={session} language={language} onState={(state) => setQuestionsEnabled(state.questions_enabled)} />}
 
-            <section className="card" aria-labelledby="ask-title">
+            {!questionsEnabled && <section className="card" aria-labelledby="ask-title"><div className="card-head"><div><p className="section-kicker">Questions</p><h2 id="ask-title">질문 받지 않음 <span className="muted">/ Questions are closed</span></h2><p>이 행사는 질문을 받지 않습니다. / This event is not taking questions.</p></div></div></section>}
+
+            {questionsEnabled && <><section className="card" aria-labelledby="ask-title">
               <div className="card-head"><div><p className="section-kicker">Ask a question</p><h2 id="ask-title">질문 남기기 <span className="muted">/ Ask a question</span></h2><p>{selectedRoom.title} 방의 운영자와 발표자가 확인할 수 있습니다.</p></div></div>
               <form className="form-stack" onSubmit={submitQuestion}>
                 <p className="field-hint">질문 내용은 설정된 외부 AI 제공자에게 전송될 수 있으며 닉네임과 함께 저장됩니다. Question text may be sent to an external AI provider and stored with your nickname.</p>
@@ -244,7 +249,7 @@ function App() {
             <section className="card" aria-labelledby="my-questions-title">
               <div className="card-head"><div><p className="section-kicker">Your questions</p><h2 id="my-questions-title">내 질문</h2><p>이 목록은 이 브라우저에서 전송한 질문의 응답입니다.</p></div></div>
               {myQuestions.length === 0 ? <div className="empty-state"><strong>아직 보낸 질문이 없습니다.</strong><p>질문을 보내면 전송 및 번역 상태가 여기에 나타납니다.</p></div> : <ul className="question-list">{myQuestions.map((question) => <li className="question-card" key={question.id}><div className="question-topline"><div className="question-copy"><strong>{question.nickname || nickname || "참가자"}</strong><div className="question-meta"><span>{question.status}</span><span className={`status-pill ${translationTone(question.translation_status)}`}>{translationLabel(question.translation_status)}</span></div></div></div><p className="question-text">{question.source_text ?? questionText}</p>{question.translated_text && <p className="question-translation">{question.translated_text}</p>}</li>)}</ul>}
-            </section>
+            </section></>}
           </>}
         </div>
       )}

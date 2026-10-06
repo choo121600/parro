@@ -58,9 +58,14 @@ async def lifespan(app: FastAPI):
             async with app.state.db_lock:
                 return await events_repo.get_room_glossary(conn, room_id)
 
+        async def room_settings(room_id: str) -> dict:
+            async with app.state.db_lock:
+                return await events_repo.get_room_settings(conn, room_id)
+
         audio = AudioRuntime(
             app.state.rooms, interpreter, config.livekit_url, config.livekit_api_key, config.livekit_api_secret,
             drafts=os.getenv("PARRO_DRAFT_CAPTIONS", "1") != "0", glossary=room_glossary,
+            settings=room_settings,
         )
         app.state.audio = audio
         qna = QnAService(conn, translator.translate_to if translator else None, app.state.db_lock)

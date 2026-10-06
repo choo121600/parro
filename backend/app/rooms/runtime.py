@@ -110,6 +110,9 @@ class MicrophoneInput:
     drafts: DraftCaptioner | None = None
     # The event glossary as of the latest utterance: [{"term", "translation"}].
     glossary: tuple[dict, ...] = ()
+    # Whether the event lets the audience listen, as of the latest utterance.
+    # Off skips speech synthesis and playout entirely; captions are unaffected.
+    audio_enabled: bool = True
     # Recently captioned source text: context for translating the next utterance.
     recent_text: deque[str] = field(default_factory=lambda: deque(maxlen=TRANSLATION_CONTEXT_UTTERANCES))
     active: bool = True
@@ -120,10 +123,12 @@ class MicrophoneInput:
 
 class AudioRuntime:
     def __init__(self, rooms, provider, livekit_url: str | None, api_key: str | None, api_secret: str | None,
-                 *, drafts: bool = True, glossary: Callable[[str], Awaitable[list[dict]]] | None = None):
+                 *, drafts: bool = True, glossary: Callable[[str], Awaitable[list[dict]]] | None = None,
+                 settings: Callable[[str], Awaitable[dict]] | None = None):
         self.rooms = rooms
-        # Looks up a room's event glossary; read once per utterance so edits apply live.
+        # Look up a room's event glossary and settings; read once per utterance so edits apply live.
         self.glossary = glossary
+        self.settings = settings
         self.provider = provider
         self.livekit_url = livekit_url
         self.api_key = api_key
@@ -171,7 +176,7 @@ class AudioRuntime:
             source.resampler = rtc.AudioResampler(sample_rate, RATE, num_channels=1)
         self.inputs[room_id] = source
         self.health[room_id] = {"provider_state": "idle", "media_state": "idle", "error": None}
-        await self._refresh_glossary(source)
+        await self._refresh_event(source)
         source.drafts = self._open_drafts(source)
         source.task = asyncio.create_task(self._consume(source), name=f"parro-room-{room_id}")
         return source
@@ -200,13 +205,18 @@ class AudioRuntime:
             log.warning("Draft captions unavailable (%s)", type(error).__name__)
             return None
 
-    async def _refresh_glossary(self, source: MicrophoneInput) -> None:
-        if self.glossary is None:
-            return
-        try:
-            source.glossary = tuple(await self.glossary(source.room_id))
-        except Exception as error:  # A failed lookup keeps the previous glossary.
-            log.warning("Glossary lookup failed (%s)", type(error).__name__)
+    async def _refresh_event(self, source: MicrophoneInput) -> None:
+        # A failed lookup keeps the previous value.
+        if self.glossary is not None:
+            try:
+                source.glossary = tuple(await self.glossary(source.room_id))
+            except Exception as error:
+                log.warning("Glossary lookup failed (%s)", type(error).__name__)
+        if self.settings is not None:
+            try:
+                source.audio_enabled = bool((await self.settings(source.room_id))["audio_enabled"])
+            except Exception as error:
+                log.warning("Event settings lookup failed (%s)", type(error).__name__)
 
     def _end_utterance(self, source: MicrophoneInput) -> int:
         utterance = source.utterance
@@ -342,7 +352,7 @@ class AudioRuntime:
 
         async def transcribe(chunk):
             await guard()
-            await self._refresh_glossary(source)
+            await self._refresh_event(source)
             vocabulary = glossary_vocabulary(source.glossary)
             try:
                 return await asyncio.wait_for(
@@ -443,7 +453,7 @@ class AudioRuntime:
                             # time and must never hold back the next transcription. When a
                             # language's audio is still busy, that segment's audio is
                             # skipped (audio-only gap) instead of queueing unbounded speech.
-                            for language in ("en", "ko"):
+                            for language in (("en", "ko") if source.audio_enabled else ()):
                                 queue = source.playout_queues[language]
                                 if queue.full():
                                     reason = "audio_behind"

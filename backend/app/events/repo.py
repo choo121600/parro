@@ -189,6 +189,42 @@ async def set_glossary(conn: aiosqlite.Connection, event_id: str, entries: list[
     return entries
 
 
+# Audience features an organizer can switch off per event: listening to the
+# interpreted audio, and sending questions. Captions are always on.
+DEFAULT_EVENT_SETTINGS = {"audio_enabled": True, "questions_enabled": True}
+
+
+def _settings_dict(row: aiosqlite.Row | None) -> dict:
+    if row is None:
+        return dict(DEFAULT_EVENT_SETTINGS)
+    return {"audio_enabled": bool(row["audio_enabled"]), "questions_enabled": bool(row["questions_enabled"])}
+
+
+async def get_settings(conn: aiosqlite.Connection, event_id: str) -> dict:
+    cur = await conn.execute("SELECT audio_enabled, questions_enabled FROM event_settings WHERE event_id=?", (event_id,))
+    return _settings_dict(await cur.fetchone())
+
+
+async def set_settings(conn: aiosqlite.Connection, event_id: str, *, audio_enabled: bool, questions_enabled: bool) -> dict:
+    await conn.execute(
+        "INSERT INTO event_settings (event_id, audio_enabled, questions_enabled) VALUES (?, ?, ?) "
+        "ON CONFLICT(event_id) DO UPDATE SET audio_enabled=excluded.audio_enabled, "
+        "questions_enabled=excluded.questions_enabled",
+        (event_id, int(audio_enabled), int(questions_enabled)),
+    )
+    await conn.commit()
+    return {"audio_enabled": audio_enabled, "questions_enabled": questions_enabled}
+
+
+async def get_room_settings(conn: aiosqlite.Connection, room_id: str) -> dict:
+    cur = await conn.execute(
+        "SELECT st.audio_enabled, st.questions_enabled FROM sessions s "
+        "JOIN event_settings st ON st.event_id = s.event_id WHERE s.id=?",
+        (room_id,),
+    )
+    return _settings_dict(await cur.fetchone())
+
+
 async def get_room_glossary(conn: aiosqlite.Connection, room_id: str) -> list[dict]:
     cur = await conn.execute(
         "SELECT g.entries FROM sessions s JOIN event_glossaries g ON g.event_id = s.event_id WHERE s.id=?",

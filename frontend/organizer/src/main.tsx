@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import QRCode from "qrcode";
 import { api, ApiError, type EventInfo, type Question, type RoomInfo, type SessionInfo, type SpeakerInvite } from "../../shared/api";
 import { RoomAudio } from "../../shared/RoomAudio";
+import { EventSettingsEditor } from "./EventSettingsEditor";
 import { GlossaryEditor } from "./GlossaryEditor";
 import "../../shared/styles.css";
 
@@ -449,6 +450,7 @@ function App() {
                 {rooms.length > 0 ? <div className="room-picker" aria-label="행사 방 선택">{rooms.map((room) => <button key={room.id} className="room-choice" type="button" aria-pressed={roomId === room.id} onClick={() => selectRoom(room.id)} disabled={inviteBusy || Boolean(hidingQuestion)}><span><strong>{room.title}</strong><small>방 ID · <span className="mono">{room.id}</span></small></span><span aria-hidden="true">{roomId === room.id ? "✓" : "›"}</span></button>)}</div> : workspaceLoading ? <div className="loading-state" role="status"><span className="loading-dot" />방 목록 불러오는 중…</div> : <div className="empty-state"><strong>이 행사에 방이 없습니다.</strong><p>행사를 만들 때 방을 지정해 주세요.</p></div>}
               </section>
 
+              <EventSettingsEditor key={`settings-${event.id}`} eventId={event.id} />
               <GlossaryEditor key={event.id} eventId={event.id} />
 
               {selectedRoom && (

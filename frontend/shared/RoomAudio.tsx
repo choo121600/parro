@@ -2,7 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import { api, newClientRequestId, type Language, type Role, type RoomState, type SessionInfo } from "./api";
 import type { startListening, startMicrophone } from "./audio";
 
-interface Props { roomId: string; role: Role; session: SessionInfo; language?: Language }
+interface Props {
+  roomId: string; role: Role; session: SessionInfo; language?: Language;
+  /** Receives every room state, e.g. so the page can follow the organizer's audience settings. */
+  onState?: (state: RoomState) => void;
+}
 type MicHandle = Awaited<ReturnType<typeof startMicrophone>>;
 type ListenerHandle = Awaited<ReturnType<typeof startListening>>;
 interface Caption { sequence: number; utterance: number | null; text: string; original: string; sourceLanguage: Language }
@@ -61,7 +65,7 @@ function interpretationNotice(code: string): string {
   return `통역 상태 / Interpretation: ${code}. 자막을 유지하며 복구를 확인합니다.`;
 }
 
-export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
+export function RoomAudio({ roomId, role, session, language = "ko", onState }: Props) {
   const [state, setState] = useState<RoomState | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -82,11 +86,14 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
   const listener = useRef<ListenerHandle | null>(null);
   const listenerAttempt = useRef<{ handle: ListenerHandle | null; terminated: boolean } | null>(null);
   const generation = useRef<number | null>(null);
+  const onStateRef = useRef(onState);
+  onStateRef.current = onState;
 
   function update(value: RoomState) {
     if (stateRef.current && stateRef.current.source_generation !== value.source_generation) { setCaptions([]); setDrafts([]); }
     stateRef.current = value;
     setState(value);
+    onStateRef.current?.(value);
   }
 
   useEffect(() => {
@@ -261,6 +268,16 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
     setMicStatus("stopped");
   }
 
+  // The organizer can turn listening off mid-event: stop any playing audio.
+  const audioEnabled = state?.audio_enabled ?? true;
+  useEffect(() => {
+    if (audioEnabled) return;
+    const handle = listener.current;
+    listener.current = null;
+    listenerAttempt.current = null;
+    if (handle) { void handle.stop(); setPlaybackStatus("stopped"); }
+  }, [audioEnabled]);
+
   async function enableListener() {
     const signal = lifetime.current.signal;
     if (listener.current) { await listener.current.resumeAudio(); return; }
@@ -346,7 +363,7 @@ export function RoomAudio({ roomId, role, session, language = "ko" }: Props) {
       {role === "speaker" && <div className="button-row mt-12"><button className="btn btn-primary" disabled={busy || Boolean(microphone.current)} onClick={() => void action(enableMicrophone)}>마이크 연결 / Connect microphone</button><button className="btn btn-secondary" disabled={busy || !microphone.current} onClick={() => void action(stopMicrophone)}>마이크 끄기 / Disconnect microphone</button><span role="status">마이크 / Microphone: {micStatus}</span></div>}
       {role !== "audience" && state.can_control && <div className="button-row mt-12"><button className="btn btn-primary" disabled={busy || state.running || !state.source_ready} onClick={() => void action(() => api.command(roomId, role, state.control_epoch, "start", newClientRequestId()))}>통역 시작 / Start interpretation</button><button className="btn btn-danger" disabled={busy || !state.running} onClick={() => void action(() => api.command(roomId, role, state.control_epoch, "stop", newClientRequestId()))}>통역 정지 / Stop interpretation</button></div>}
       {role === "admin" && <div className="button-row mt-12"><button className="btn btn-secondary" disabled={busy || !state.source_owner_id || state.control_holder === "speaker"} onClick={() => void action(() => api.delegateControl(roomId, state.control_epoch, state.source_owner_id!))}>발표자에게 제어 위임</button><button className="btn btn-secondary" disabled={busy} onClick={() => void action(() => api.reclaimControl(roomId, state.control_epoch))}>{state.control_holder === "admin" ? "제어권 갱신" : "제어권 회수"}</button></div>}
-      {role === "audience" && <div className="audio-option mt-12" role="group" aria-label="음성 듣기 (선택) / Optional audio">
+      {role === "audience" && audioEnabled && <div className="audio-option mt-12" role="group" aria-label="음성 듣기 (선택) / Optional audio">
         <p className="audio-option-title">음성으로도 듣기 (선택) / Also listen to audio (optional)</p>
         <p className="field-hint">자막과 함께 원음과 통역 음성을 들을 수 있습니다. 이어폰 사용을 권장합니다. / Hear the original and interpreted audio alongside captions; earphones recommended.</p>
         <div className="button-row"><button className="btn btn-secondary" disabled={busy} onClick={() => void action(enableListener)}>듣기 / Listen · 재생 허용</button><button className="btn btn-secondary" disabled={!listener.current} onClick={() => { const handle = listener.current; listener.current = null; listenerAttempt.current = null; void handle?.stop(); setPlaybackStatus("stopped"); }}>청취 중지 / Stop listening</button><span role="status">재생 / Playback: {playbackStatus}</span></div>
