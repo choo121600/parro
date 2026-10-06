@@ -319,6 +319,12 @@ async def test_source_authorization_heartbeats_only_when_requested_and_can_check
     )
     assert heartbeated["source_lease_expires_at"] != expiry
     assert heartbeated["source_ready"] is True
+    # The lease outlives the microphone socket's stall timeout.
+    from app.api.audio_routes import MIC_STALL_SECONDS
+
+    remaining = datetime.fromisoformat(heartbeated["source_lease_expires_at"]) - datetime.now(UTC)
+    assert MIC_STALL_SECONDS == 30
+    assert timedelta(seconds=MIC_STALL_SECONDS) < remaining <= timedelta(seconds=35)
 
 
 @pytest.mark.asyncio

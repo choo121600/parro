@@ -20,6 +20,9 @@ from app.rooms.service import RoomConflictError
 
 router = APIRouter(prefix="/api")
 
+# A speaker socket silent this long (no frames at all, not merely quiet speech) is dropped.
+MIC_STALL_SECONDS = 30
+
 
 class Generation(Input):
     generation: int = Field(ge=0)
@@ -172,7 +175,7 @@ async def audio_input(ws: WebSocket, room_id: str):
         )
         await ws.send_json({"type": "ready", "generation": generation})
         while True:
-            raw = await asyncio.wait_for(ws.receive_text(), timeout=12)
+            raw = await asyncio.wait_for(ws.receive_text(), timeout=MIC_STALL_SECONDS)
             if len(raw) > 32768:
                 raise ValueError("Microphone frame too large")
             message = json.loads(raw)

@@ -14,7 +14,9 @@ import aiosqlite
 from anyio import CancelScope
 
 _CONTROL_LEASE = timedelta(seconds=60)
-_SOURCE_LEASE = timedelta(seconds=15)
+# Outlives the 30s microphone stall timeout so a briefly frozen speaker device
+# (sleeping screen, network blip) keeps the source instead of stopping interpretation.
+_SOURCE_LEASE = timedelta(seconds=35)
 _MAX_COMMAND_ID_LENGTH = 128
 _MAX_COMMANDS_PER_EPOCH = 256
 
