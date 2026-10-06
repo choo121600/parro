@@ -64,7 +64,7 @@ test("in-progress draft is faint and replaced by the confirmed caption", async (
   await context.close();
 });
 
-test("subtitle view keeps the newest lines, history and caption size persist", async ({ page, browser }) => {
+test("captions stay scrollable at any size, size persists, full screen works without the fullscreen API", async ({ page, browser }) => {
   await page.goto("/organizer/");
   await page.getByLabel(/사용자 이름/).fill("e2e-admin");
   await page.getByLabel(/비밀번호/).fill("parro-e2e-password-only");
@@ -74,8 +74,10 @@ test("subtitle view keeps the newest lines, history and caption size persist", a
   await page.getByRole("button", { name: "행사 만들기", exact: true }).click();
   const event = await (await response).json() as { join_token: string; rooms: { id: string }[] };
 
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const audience = await context.newPage();
+  // iPhone Safari offers no element full screen; the panel must still cover the screen.
+  await audience.addInitScript(() => { Object.defineProperty(Element.prototype, "requestFullscreen", { value: undefined, configurable: true }); });
   let send: (message: object) => void = () => { throw new Error("caption stream not connected"); };
   let resolveConnected: () => void = () => {};
   let connected = new Promise<void>((resolve) => { resolveConnected = resolve; });
@@ -98,18 +100,30 @@ test("subtitle view keeps the newest lines, history and caption size persist", a
     send({ type: "caption", room_id: roomId, generation, sequence: index, utterance: index, text: `문장 ${index}`,
            original_text: `Sentence ${index}`, source_language: "en", confirmed: true });
   }
-  await expect(lines).toHaveText(["문장 2", "문장 3", "문장 4"]);
+  await expect(lines).toHaveText(["문장 0", "문장 1", "문장 2", "문장 3", "문장 4"]);
   // A code-switched utterance arrives as two segments but reads as one line.
   send({ type: "caption", room_id: roomId, generation, sequence: 5, utterance: 5, text: "그리고", original_text: "and", source_language: "en", confirmed: true });
   send({ type: "caption", room_id: roomId, generation, sequence: 6, utterance: 5, text: "끝입니다.", original_text: "that's it.", source_language: "en", confirmed: true });
-  await expect(lines).toHaveText(["문장 3", "문장 4", "그리고 끝입니다."]);
-
-  const history = audience.getByRole("button", { name: "이전 자막" });
-  await history.click();
-  await expect(history).toHaveAttribute("aria-pressed", "true");
   await expect(lines).toHaveText(["문장 0", "문장 1", "문장 2", "문장 3", "문장 4", "그리고 끝입니다."]);
-  await history.click();
-  await expect(lines).toHaveCount(3);
+  await expect(audience.getByRole("button", { name: "이전 자막" })).toHaveCount(0);
+
+  // At the smallest size older captions are still reachable by scrolling, and new captions follow the bottom.
+  for (let index = 7; index < 40; index += 1) {
+    send({ type: "caption", room_id: roomId, generation, sequence: index, utterance: index, text: `문장 ${index}`,
+           original_text: `Sentence ${index}`, source_language: "en", confirmed: true });
+  }
+  await expect(lines).toHaveCount(39);
+  await audience.getByRole("button", { name: "자막 작게" }).click();
+  await expect(audience.getByTestId("caption-scale")).toHaveText("85%");
+  const element = log.first();
+  await expect.poll(() => element.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThan(2);
+  expect(await element.evaluate((node) => node.scrollHeight > node.clientHeight)).toBe(true);
+  await element.evaluate((node) => { node.scrollTop = 0; node.dispatchEvent(new Event("scroll")); });
+  send({ type: "caption", room_id: roomId, generation, sequence: 40, utterance: 40, text: "새 문장", original_text: "New", source_language: "en", confirmed: true });
+  await expect(lines.last()).toHaveText("새 문장");
+  expect(await element.evaluate((node) => node.scrollTop)).toBe(0);  // Reading older lines is not interrupted.
+  await audience.getByRole("button", { name: "자막 크게" }).click();
+  await element.evaluate((node) => { node.scrollTop = node.scrollHeight; node.dispatchEvent(new Event("scroll")); });
 
   const size = async () => Number.parseFloat(await lines.first().evaluate((node) => getComputedStyle(node).fontSize));
   const before = await size();
@@ -124,8 +138,14 @@ test("subtitle view keeps the newest lines, history and caption size persist", a
   await connected;  // The joined session reopens the room directly.
   await expect(audience.getByTestId("caption-scale")).toHaveText("145%");
 
-  await audience.getByRole("button", { name: "전체 화면" }).click();
-  await expect.poll(() => audience.evaluate(() => document.fullscreenElement?.className ?? "")).toContain("caption-panel");
+  await audience.getByRole("button", { name: "전체 화면", exact: true }).click();
+  const panel = audience.locator(".caption-panel");
+  await expect(panel).toHaveClass(/caption-expanded/);
+  const box = await panel.boundingBox();
+  expect(box).toMatchObject({ x: 0, y: 0, width: 390, height: 844 });
+  await expect.poll(() => element.evaluate((node) => node.scrollHeight - node.scrollTop - node.clientHeight)).toBeLessThan(2);
   await audience.screenshot({ path: "test-results/subtitle-view.png" });
+  await audience.getByRole("button", { name: "전체 화면 닫기" }).click();
+  await expect(panel).not.toHaveClass(/caption-expanded/);
   await context.close();
 });

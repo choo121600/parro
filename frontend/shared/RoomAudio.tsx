@@ -20,8 +20,8 @@ interface DraftCaption { utterance: number; text: string | null; original: strin
 interface CaptionLine { key: string; text: string; original: string; sourceLanguage: Language | null; draft: boolean }
 
 const LANGUAGE_LABEL: Record<Language, string> = { ko: "한국어", en: "English" };
-// Subtitle view shows the newest lines; history shows everything received.
-const SUBTITLE_LINES = 3;
+// The log follows new captions only while the reader is this close to its bottom.
+const FOLLOW_BOTTOM_PX = 48;
 const CAPTION_SCALES = [0.85, 1, 1.2, 1.45, 1.75, 2.1];
 const CAPTION_SCALE_KEY = "parro.captionScale";
 
@@ -96,7 +96,8 @@ export function RoomAudio({ roomId, role, session, language = "ko", onState, uiL
   const [drafts, setDrafts] = useState<DraftCaption[]>([]);
   const [captionLanguage, setCaptionLanguage] = useState<Language>(language);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [showHistory, setShowHistory] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const followBottom = useRef(true);
   const [captionScale, setCaptionScale] = useState(storedCaptionScale);
   const captionPanel = useRef<HTMLDivElement | null>(null);
   const captionLog = useRef<HTMLDivElement | null>(null);
@@ -224,8 +225,24 @@ export function RoomAudio({ roomId, role, session, language = "ko", onState, uiL
 
   useEffect(() => {
     const log = captionLog.current;
-    if (log) log.scrollTop = log.scrollHeight;
-  }, [captions, drafts, showOriginal, showHistory, captionScale]);
+    if (log && followBottom.current) log.scrollTop = log.scrollHeight;
+  }, [captions, drafts, showOriginal, captionScale, expanded]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    // Leaving native full screen (Esc, system gesture) also leaves the expanded view.
+    const onFullscreenChange = () => { if (!document.fullscreenElement) setExpanded(false); };
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") setExpanded(false); };
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("keydown", onKey);
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("keydown", onKey);
+      document.body.style.overflow = overflow;
+    };
+  }, [expanded]);
 
   function resizeCaptions(step: number) {
     const index = CAPTION_SCALES.indexOf(captionScale) + step;
@@ -351,31 +368,40 @@ export function RoomAudio({ roomId, role, session, language = "ko", onState, uiL
   }
 
   function toggleFullscreen() {
-    if (document.fullscreenElement) void document.exitFullscreen();
-    else void captionPanel.current?.requestFullscreen?.();
+    if (expanded) {
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+      setExpanded(false);
+      return;
+    }
+    // iPhone Safari has no element full screen; the panel then covers the page instead.
+    setExpanded(true);
+    const panel = captionPanel.current;
+    if (panel?.requestFullscreen) void panel.requestFullscreen().catch(() => undefined);
   }
 
-  const captionsPanel = <div className={`caption-panel${showHistory ? " caption-history" : ""}`} ref={captionPanel}
+  const captionsPanel = <div className={`caption-panel${expanded ? " caption-expanded" : ""}`} ref={captionPanel}
        style={{ "--caption-scale": captionScale } as React.CSSProperties}>
     <div className="caption-toolbar">
       {/* The audience picks its language on the page; the organizer and speaker may switch captions here. */}
       {role !== "audience" && <label className="caption-toggle">{t("자막 언어", "Language")} <select className="input input-compact" value={captionLanguage} onChange={(event) => setCaptionLanguage(event.target.value as Language)}><option value="ko">한국어</option><option value="en">English</option></select></label>}
       <label className="caption-toggle"><input type="checkbox" checked={showOriginal} onChange={(event) => setShowOriginal(event.target.checked)} /> {t("원문 함께 보기", "Show original")}</label>
       <span className="caption-tools">
-        <button className="btn btn-secondary btn-small" type="button" aria-pressed={showHistory} onClick={() => setShowHistory((value) => !value)}>{t("이전 자막", "History")}</button>
         <span className="caption-size" role="group" aria-label={t("자막 크기", "Caption size")}>
           <button className="btn btn-secondary btn-small" type="button" aria-label={t("자막 작게", "Smaller captions")} disabled={captionScale === CAPTION_SCALES[0]} onClick={() => resizeCaptions(-1)}>가−</button>
           <span data-testid="caption-scale">{Math.round(captionScale * 100)}%</span>
           <button className="btn btn-secondary btn-small" type="button" aria-label={t("자막 크게", "Larger captions")} disabled={captionScale === CAPTION_SCALES[CAPTION_SCALES.length - 1]} onClick={() => resizeCaptions(1)}>가+</button>
         </span>
-        <button className="btn btn-secondary btn-small" type="button" aria-label={t("전체 화면", "Full screen")} title={t("전체 화면", "Full screen")} onClick={toggleFullscreen}>⛶</button>
+        <button className="btn btn-secondary btn-small" type="button" aria-label={expanded ? t("전체 화면 닫기", "Exit full screen") : t("전체 화면", "Full screen")} title={expanded ? t("전체 화면 닫기", "Exit full screen") : t("전체 화면", "Full screen")} aria-pressed={expanded} onClick={toggleFullscreen}>{expanded ? "✕" : "⛶"}</button>
       </span>
     </div>
-    <div className="caption-log" ref={captionLog} role="log" aria-live="polite" aria-label={t("실시간 자막", "Live captions")}>
+    <div className="caption-log" ref={captionLog} onScroll={(event) => {
+      const log = event.currentTarget;
+      followBottom.current = log.scrollHeight - log.scrollTop - log.clientHeight < FOLLOW_BOTTOM_PX;
+    }} role="log" aria-live="polite" aria-label={t("실시간 자막", "Live captions")}>
       {lines.length === 0 && <p className="caption-placeholder">{waitingText}</p>}
       {/* Drafts change several times a second; screen readers get confirmed lines only. A draft's
           element is reused by its confirmed caption, so the line settles in place. */}
-      {(showHistory ? lines : lines.slice(-SUBTITLE_LINES)).map((line) => <div
+      {lines.map((line) => <div
         className={`caption-line${line.draft ? " caption-draft" : ""}`} key={line.key}
         aria-hidden={line.draft ? "true" : undefined} data-testid={line.draft ? "caption-draft" : "caption-line"}>
         <p className="caption-text">{line.text}</p>
