@@ -309,7 +309,8 @@ async def room_info(room_id: str, request: Request) -> dict:
         actor = await _actor(request, ("admin", "speaker", "audience"))
         room = await _room(request, room_id, actor)
         value = await repo.get_event(request.app.state.db, room["event_id"])
-        return {"room": room, "event": {"id": value["id"], "name": value["name"]}}
+        settings = await repo.get_settings(request.app.state.db, room["event_id"])
+        return {"room": room, "event": {"id": value["id"], "name": value["name"]}, "settings": settings}
 
 
 @router.get("/rooms/{room_id}/speaker-invites")

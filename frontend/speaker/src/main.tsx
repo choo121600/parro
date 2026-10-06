@@ -41,6 +41,8 @@ function App() {
   const [questionsLoading, setQuestionsLoading] = useState(false);
   const [questionsError, setQuestionsError] = useState("");
   const [invitationNavigation, setInvitationNavigation] = useState(0);
+  // Organizer setting: with questions off the whole Q&A section disappears.
+  const [questionsEnabled, setQuestionsEnabled] = useState(false);
 
   useEffect(() => {
     const changed = () => setInvitationNavigation((value) => value + 1);
@@ -92,7 +94,11 @@ function App() {
     const controller = new AbortController();
     setContextError("");
     void api.getSpeakerRoom(roomId, controller.signal)
-      .then((context) => { if (!controller.signal.aborted) setRoomContext(context); })
+      .then((context) => {
+        if (controller.signal.aborted) return;
+        setRoomContext(context);
+        setQuestionsEnabled(context.settings.questions_enabled);
+      })
       .catch((error: unknown) => {
         if (!(error instanceof DOMException && error.name === "AbortError")) setContextError(errorText(error));
       });
@@ -100,7 +106,7 @@ function App() {
   }, [roomId]);
 
   useEffect(() => {
-    if (!roomId || !session?.authenticated) {
+    if (!roomId || !session?.authenticated || !questionsEnabled) {
       setQuestions([]);
       setQuestionsLoading(false);
       return;
@@ -143,37 +149,31 @@ function App() {
       window.clearInterval(timer);
       controller?.abort();
     };
-  }, [roomId, session?.authenticated]);
+  }, [roomId, session?.authenticated, questionsEnabled]);
+
+  const visibleQuestions = questions.filter((question) => question.status !== "hidden");
 
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">발표자 화면 · Speaker console</p></div></div>
-        <span className="role-pill">Speaker / 발표자</span>
+        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">발표자 화면 · Speaker</p></div></div>
       </header>
-      <section className="page-intro"><p className="eyebrow">Speaker access</p><h1>발표자 공간 <span className="muted">/ Speaker space</span></h1><p className="lede">초대로 연결된 행사와 방의 공개 질문을 확인합니다.</p></section>
 
       {sessionLoading && <div className="card loading-state" role="status"><span className="loading-dot" />발표자 세션 확인 중…</div>}
-      {sessionError && !sessionLoading && <section className="card"><div className="notice error" role="alert">{sessionError}</div><p className="muted small context-footnote">발표자 초대는 운영자만 발급할 수 있습니다. 공유받은 링크를 다시 열거나 운영자에게 문의하세요.</p></section>}
-      {!sessionLoading && session?.setup_required && <p className="notice warning" role="status">발표자 접근을 위해 유효한 방별 초대가 필요합니다.</p>}
-      {roomContext && <div className="sticky-context" role="group" aria-label="현재 행사와 방"><strong>{roomContext.event.name}</strong><span>방 · {roomContext.room.title}</span><span>Speaker / 발표자</span></div>}
+      {sessionError && !sessionLoading && <section className="card"><div className="notice error" role="alert">{sessionError}</div><p className="muted small context-footnote">공유받은 초대 링크를 다시 열거나 운영자에게 새 초대를 요청하세요.</p></section>}
 
       {session?.authenticated && <div className="stack">
-        <section className="card" aria-labelledby="room-context-title">
-          {roomContext ? <>
-            <div className="card-head"><div><p className="section-kicker">Event · Room context</p><h2 id="room-context-title">{roomContext.event.name}</h2><p>방 · Room: <strong>{roomContext.room.title}</strong></p></div><span className="status-pill neutral">Speaker / 발표자</span></div>
-            <div className="question-meta"><span>행사 ID · <code>{roomContext.event.id}</code></span><span>방 ID · <code>{roomContext.room.id}</code></span></div>
-          </> : contextError ? <p className="notice error" role="alert">방 정보를 불러오지 못했습니다: {contextError}</p> : <div className="loading-state" role="status"><span className="loading-dot" />행사와 방 정보 불러오는 중…</div>}
-        </section>
-        {roomContext && <RoomAudio key={roomContext.room.id} roomId={roomContext.room.id} role="speaker" session={session} />}
+        {roomContext ? <section className="page-intro"><p className="eyebrow">{roomContext.event.name}</p><h1>{roomContext.room.title}</h1></section>
+          : contextError ? <p className="notice error" role="alert">방 정보를 불러오지 못했습니다: {contextError}</p>
+          : <div className="card loading-state" role="status"><span className="loading-dot" />방 정보 불러오는 중…</div>}
+        {roomContext && <RoomAudio key={roomContext.room.id} roomId={roomContext.room.id} role="speaker" session={session} onState={(state) => setQuestionsEnabled(state.questions_enabled)} />}
 
-        <section className="card" aria-labelledby="questions-title">
-          <div className="card-head"><div><p className="section-kicker">Audience Q&amp;A · automatic refresh every 2 seconds</p><h2 id="questions-title">참가자 질문</h2><p>{roomContext ? `${roomContext.room.title} 방의 질문입니다.` : "이 초대에 연결된 방의 질문입니다."}</p></div><span className="status-pill neutral">자동 갱신 · 2초</span></div>
+        {roomContext && questionsEnabled && <section className="card" aria-labelledby="questions-title">
+          <div className="card-head"><div><h2 id="questions-title">참가자 질문</h2></div></div>
           {questionsError && <p className="notice error" role="alert">질문을 불러오지 못했습니다: {questionsError}</p>}
-          {questionsLoading && questions.length === 0 ? <div className="loading-state" role="status"><span className="loading-dot" />질문 불러오는 중…</div> : questions.length === 0 ? <div className="empty-state"><strong>아직 질문이 없습니다.</strong><p>참가자가 질문을 보내면 여기에 표시됩니다.</p></div> : <ul className="question-list">{questions.filter((question) => question.status !== "hidden").map((question) => <li className="question-card" key={question.id}><div className="question-topline"><div className="question-copy"><strong>{question.nickname || "익명 참가자"}</strong><div className="question-meta"><span>{question.mode}</span><span>{question.status}</span><span className={`status-pill ${translationTone(question.translation_status)}`}>{translationLabel(question.translation_status)}</span></div></div></div><p className="question-text">{question.source_text || "질문 내용이 없습니다."}</p>{question.translated_text && <p className="question-translation">{question.translated_text}</p>}</li>)}</ul>}
-        </section>
+          {questionsLoading && questions.length === 0 ? <div className="loading-state" role="status"><span className="loading-dot" />질문 불러오는 중…</div> : visibleQuestions.length === 0 ? <div className="empty-state"><p>참가자가 질문을 보내면 여기에 표시됩니다.</p></div> : <ul className="question-list">{visibleQuestions.map((question) => <li className="question-card" key={question.id}><div className="question-topline"><div className="question-copy"><strong>{question.nickname || "익명 참가자"}</strong>{question.translation_status === "pending" || question.translation_status === "failed" ? <div className="question-meta"><span className={`status-pill ${translationTone(question.translation_status)}`}>{translationLabel(question.translation_status)}</span></div> : null}</div></div><p className="question-text">{question.source_text || "질문 내용이 없습니다."}</p>{question.translated_text && <p className="question-translation">{question.translated_text}</p>}</li>)}</ul>}
+        </section>}
       </div>}
-      <footer className="app-footer"><p className="muted small">발표자 접근과 통역 제어권은 별개입니다. 마이크 연결 후 운영자가 통역을 시작하거나 제어권을 위임합니다.</p></footer>
     </main>
   );
 }

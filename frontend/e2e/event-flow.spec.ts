@@ -52,7 +52,7 @@ test("three-room event survives refresh, questions stay isolated, invites revoke
   await audience.reload();
   await expect(audience.getByRole("heading", { name: /airflow asia meetup browser test · Workshop/ })).toBeVisible();
   await audience.getByLabel("표시 언어 / Language", { exact: true }).selectOption("en");
-  await expect(audience.getByText("Display language set to English.", { exact: true })).toBeVisible();
+  await expect(audience.getByLabel("표시 언어 / Language", { exact: true })).toHaveValue("en");
 
   const invitationResponse = page.waitForResponse((r) => r.url().endsWith("/speaker-invites") && r.request().method() === "POST");
   await page.getByRole("button", { name: "초대 링크 발급" }).click();
@@ -65,6 +65,7 @@ test("three-room event survives refresh, questions stay isolated, invites revoke
   expect(new URL(speaker.url()).hash).toBe("");
   await speaker.reload();
   await expect(speaker.locator(".question-card")).toHaveCount(1);
+  await speaker.screenshot({ path: "test-results/speaker-stage1.png", fullPage: true });
   await page.getByRole("button", { name: "질문 숨기기", exact: true }).click();
   await expect(page.locator(".question-card")).toHaveCount(0);
   await expect(speaker.locator(".question-card")).toHaveCount(0);
@@ -139,9 +140,10 @@ test("organizer turns audience questions off and the joined audience follows liv
   await expect(questionBox).toBeVisible();
 
   await questions.uncheck();
-  await expect(page.getByText("참가자 화면에서 질문 입력이 사라지고", { exact: false })).toBeVisible();
-  await expect(audience.getByRole("heading", { name: /질문 받지 않음/ })).toBeVisible({ timeout: 10_000 });
-  await expect(questionBox).toHaveCount(0);
+  await expect(page.getByText("질문 기능이 사라지고", { exact: false })).toBeVisible();
+  // Turned off means gone: no question form and no "closed" placeholder either.
+  await expect(questionBox).toHaveCount(0, { timeout: 10_000 });
+  await expect(audience.getByRole("heading", { name: /질문/ })).toHaveCount(0);
 
   await listening.uncheck();
   await page.reload();
@@ -151,4 +153,61 @@ test("organizer turns audience questions off and the joined audience follows liv
   await page.getByLabel("질문 받기").check();
   await expect(audience.getByLabel("질문 · Question", { exact: true })).toBeVisible({ timeout: 10_000 });
   await context.close();
+});
+
+test("features turned off are absent from the audience and speaker pages", async ({ page }) => {
+  // Interpretation is configured (audio_supported) but the organizer turned listening and questions off.
+  const state = {
+    room_id: "room-1", control_epoch: 1, control_holder: "admin", holder_id: null,
+    source_owner_id: null, source_generation: 1, source_ready: false, running: false,
+    source_is_mine: false, can_control: false, audio_supported: true, audio_enabled: false, questions_enabled: false,
+    input_connected: false, input_samples: 0, provider_state: "idle", media_state: "idle", error: null,
+  };
+  const settings = { audio_enabled: false, questions_enabled: false };
+  const requested: string[] = [];
+  await page.route("**/api/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    requested.push(path);
+    const role = new URL(route.request().url()).searchParams.get("role") ?? route.request().headers()["x-parro-role"];
+    let body: unknown;
+    if (path === "/api/join/off") {
+      body = { event: { id: "event-1", name: "Captions only", status: "active", join_token: "off" },
+               rooms: [{ id: "room-1", title: "Main", is_live: true }], settings };
+    } else if (path === "/api/me") {
+      body = role === "speaker"
+        ? { authenticated: true, setup_required: false, role: "speaker", event_id: "event-1", room_id: "room-1", csrf_token: "fixture-csrf" }
+        : { authenticated: true, setup_required: false, role: "audience", event_id: "event-1", chosen_language: "ko", csrf_token: "fixture-csrf" };
+    } else if (path === "/api/rooms/room-1") {
+      body = { room: { id: "room-1", event_id: "event-1", title: "Main" }, event: { id: "event-1", name: "Captions only" }, settings };
+    } else if (path.endsWith("/state")) {
+      body = state;
+    } else {
+      throw new Error(`Unexpected fixture API request: ${path}`);
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+  await page.addInitScript(() => {
+    class StatusSocket {
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor() { queueMicrotask(() => this.onopen?.()); }
+      close() { /* No external status stream in this fixture. */ }
+    }
+    Object.defineProperty(window, "WebSocket", { configurable: true, value: StatusSocket });
+  });
+
+  await page.goto("/audience/?event=off&room=room-1");
+  const audio = page.locator('section[aria-label="실시간 자막과 통역 상태"]');
+  await expect(audio.getByRole("log", { name: "실시간 자막 / Live captions" })).toContainText("통역이 시작되면");
+  await expect(page.getByRole("heading", { name: "Captions only · Main" })).toBeVisible();
+  await expect(page.getByText(/듣기|Listen|Playback/)).toHaveCount(0);
+  await expect(page.getByText(/질문|Question/)).toHaveCount(0);
+  await expect(page.getByLabel("표시 언어 / Language", { exact: true })).toHaveValue("ko");
+
+  await page.goto("/speaker/");
+  await expect(page.getByRole("button", { name: "마이크 연결 / Connect microphone" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Main" })).toBeVisible();
+  await expect(page.getByText(/질문|Question/)).toHaveCount(0);
+  expect(requested.filter((path) => path.endsWith("/questions"))).toEqual([]);
+  await page.screenshot({ path: "test-results/speaker-features-off.png", fullPage: true });
 });

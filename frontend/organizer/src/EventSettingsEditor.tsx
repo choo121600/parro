@@ -14,13 +14,13 @@ const OPTIONS: { key: keyof EventSettings; label: string; on: string; off: strin
     key: "audio_enabled",
     label: "음성으로 듣기",
     on: "참가자가 통역 음성을 들을 수 있습니다.",
-    off: "자막만 제공합니다. 음성 합성을 하지 않아 비용도 줄어듭니다.",
+    off: "참가자 화면에서 듣기 기능이 사라집니다. 자막만 제공하고 음성 합성을 하지 않아 비용도 줄어듭니다.",
   },
   {
     key: "questions_enabled",
     label: "질문 받기",
     on: "참가자가 질문을 보낼 수 있습니다.",
-    off: "참가자 화면에서 질문 입력이 사라지고, 새 질문은 거절됩니다.",
+    off: "참가자와 발표자 화면에서 질문 기능이 사라지고, 새 질문은 거절됩니다.",
   },
 ];
 

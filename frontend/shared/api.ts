@@ -77,6 +77,7 @@ export interface SpeakerInviteIssue {
 export interface SpeakerRoomInfo {
   room: RoomInfo;
   event: Pick<EventInfo, "id" | "name">;
+  settings: EventSettings;
 }
 
 export interface RoomControlState {

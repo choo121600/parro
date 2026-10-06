@@ -324,12 +324,12 @@ export function RoomAudio({ roomId, role, session, language = "ko", onState }: P
   }
 
   return <section className="card" aria-label="실시간 자막과 통역 상태">
-    <div className="card-head"><div><p className="section-kicker">Live captions · 실시간 자막</p><h2>실시간 자막 <span className="muted">/ Live captions</span></h2></div>{state?.running && <span className="status-pill complete">진행 중 · Live</span>}</div>
+    <div className="card-head"><div><h2>실시간 자막 <span className="muted">/ Live captions</span></h2></div>{state?.running && <span className="status-pill complete">진행 중 · Live</span>}</div>
     <div className={`caption-panel${showHistory ? " caption-history" : ""}`} ref={captionPanel}
          style={{ "--caption-scale": captionScale } as React.CSSProperties}>
       <div className="caption-toolbar">
-        {role === "audience" ? <span className="language-pill">{LANGUAGE_LABEL[captionLanguage]}</span> :
-          <label className="caption-toggle">자막 언어 / Language <select className="input input-compact" value={captionLanguage} onChange={(event) => setCaptionLanguage(event.target.value as Language)}><option value="ko">한국어</option><option value="en">English</option></select></label>}
+        {/* The audience picks its language once, on the page; staff may switch captions here. */}
+        {role !== "audience" && <label className="caption-toggle">자막 언어 / Language <select className="input input-compact" value={captionLanguage} onChange={(event) => setCaptionLanguage(event.target.value as Language)}><option value="ko">한국어</option><option value="en">English</option></select></label>}
         <label className="caption-toggle"><input type="checkbox" checked={showOriginal} onChange={(event) => setShowOriginal(event.target.checked)} /> 원문 함께 보기 / Show original</label>
         <span className="caption-size" role="group" aria-label="자막 크기 / Caption size">
           <button className="btn btn-secondary btn-small" type="button" aria-label="자막 작게 / Smaller captions" disabled={captionScale === CAPTION_SCALES[0]} onClick={() => resizeCaptions(-1)}>가−</button>
@@ -355,17 +355,18 @@ export function RoomAudio({ roomId, role, session, language = "ko", onState }: P
     </div>
     {state && !state.audio_supported && <p className="field-hint mt-12">통역 기능이 아직 설정되지 않았습니다. / Interpretation is not configured yet.</p>}
     {state?.audio_supported && <>
-      <p className="field-hint mt-12">발표 음성은 자막 생성을 위해 외부 AI 제공자에게 전송됩니다. 녹음은 제공하지 않습니다. Speech is sent to the configured AI provider for captions; recording is not provided.</p>
-      {role !== "audience" && <>
-        <p className="field-hint">수신된 마이크 입력 / Received microphone samples: {state.input_samples}</p>
+      {role === "speaker" && <p className="field-hint mt-12">발표 음성은 자막 생성을 위해 외부 AI 제공자에게 전송되며 녹음하지 않습니다. / Your speech is sent to an AI provider for captions and is not recorded.</p>}
+      {role === "admin" && <>
+        <p className="field-hint mt-12">수신된 마이크 입력 / Received microphone samples: {state.input_samples}</p>
         <dl className="question-meta"><div>제어 / Control: {state.control_holder === "admin" ? "운영자 / Organizer" : "위임된 발표자 / Delegated speaker"}</div><div>운영 요청 / Requested: {state.running ? "시작 / Started" : "정지 / Stopped"}</div><div>마이크 연결 / Mic: {state.input_connected ? "연결됨 / Connected" : "대기 / Waiting"}</div><div>AI: {state.provider_state}</div><div>Media: {state.media_state}</div><div>상태 연결 / Status: {streamStatus}</div></dl>
       </>}
       {role === "speaker" && <div className="button-row mt-12"><button className="btn btn-primary" disabled={busy || Boolean(microphone.current)} onClick={() => void action(enableMicrophone)}>마이크 연결 / Connect microphone</button><button className="btn btn-secondary" disabled={busy || !microphone.current} onClick={() => void action(stopMicrophone)}>마이크 끄기 / Disconnect microphone</button><span role="status">마이크 / Microphone: {micStatus}</span></div>}
+      {role === "speaker" && !state.can_control && <p className="field-hint mt-12">통역 시작과 정지는 운영자가 합니다. / The organizer starts and stops interpretation.</p>}
       {role !== "audience" && state.can_control && <div className="button-row mt-12"><button className="btn btn-primary" disabled={busy || state.running || !state.source_ready} onClick={() => void action(() => api.command(roomId, role, state.control_epoch, "start", newClientRequestId()))}>통역 시작 / Start interpretation</button><button className="btn btn-danger" disabled={busy || !state.running} onClick={() => void action(() => api.command(roomId, role, state.control_epoch, "stop", newClientRequestId()))}>통역 정지 / Stop interpretation</button></div>}
       {role === "admin" && <div className="button-row mt-12"><button className="btn btn-secondary" disabled={busy || !state.source_owner_id || state.control_holder === "speaker"} onClick={() => void action(() => api.delegateControl(roomId, state.control_epoch, state.source_owner_id!))}>발표자에게 제어 위임</button><button className="btn btn-secondary" disabled={busy} onClick={() => void action(() => api.reclaimControl(roomId, state.control_epoch))}>{state.control_holder === "admin" ? "제어권 갱신" : "제어권 회수"}</button></div>}
       {role === "audience" && audioEnabled && <div className="audio-option mt-12" role="group" aria-label="음성 듣기 (선택) / Optional audio">
         <p className="audio-option-title">음성으로도 듣기 (선택) / Also listen to audio (optional)</p>
-        <p className="field-hint">자막과 함께 원음과 통역 음성을 들을 수 있습니다. 이어폰 사용을 권장합니다. / Hear the original and interpreted audio alongside captions; earphones recommended.</p>
+        <p className="field-hint">이어폰 사용을 권장합니다. / Earphones recommended.</p>
         <div className="button-row"><button className="btn btn-secondary" disabled={busy} onClick={() => void action(enableListener)}>듣기 / Listen · 재생 허용</button><button className="btn btn-secondary" disabled={!listener.current} onClick={() => { const handle = listener.current; listener.current = null; listenerAttempt.current = null; void handle?.stop(); setPlaybackStatus("stopped"); }}>청취 중지 / Stop listening</button><span role="status">재생 / Playback: {playbackStatus}</span></div>
       </div>}
       {state.error && <p className="notice warning" role="status">{state.error} · 연결/권한을 확인하고 다시 시도하세요.</p>}

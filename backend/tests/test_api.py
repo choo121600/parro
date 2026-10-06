@@ -209,6 +209,7 @@ def test_admin_turns_off_audience_audio_and_questions(client):
     assert saved.json() == off
     assert client.get(url, headers=admin).json() == off
     assert client.get(f"/api/join/{event['join_token']}").json()["settings"] == off
+    assert client.get(f"/api/rooms/{rooms[0]['id']}", headers=admin).json()["settings"] == off  # Speaker page.
 
     # The audience page follows the room state; the server enforces both switches.
     state = client.get(f"/api/rooms/{rooms[0]['id']}/state", headers=audience).json()

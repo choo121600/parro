@@ -51,7 +51,6 @@ function App() {
   const [questionState, setQuestionState] = useState<"idle" | "sending" | "success" | "error">("idle");
   const [questionError, setQuestionError] = useState("");
   const [ownQuestions, setOwnQuestions] = useState<Record<string, Question[]>>({});
-  const [languageNotice, setLanguageNotice] = useState("");
   // Organizer setting; the live room state keeps it current after loading.
   const [questionsEnabled, setQuestionsEnabled] = useState(true);
   const activeQuestion = useRef<AbortController | null>(null);
@@ -72,7 +71,8 @@ function App() {
         setEventInfo(data);
         setQuestionsEnabled(data.settings.questions_enabled);
         const matchingRoom = data.rooms.find((room) => room.id === roomParam);
-        const nextRoomId = matchingRoom?.id ?? "";
+        // A single-room event has nothing to choose.
+        const nextRoomId = matchingRoom?.id ?? (data.rooms.length === 1 ? data.rooms[0]!.id : "");
         setRoomId(nextRoomId);
         if (roomParam && !matchingRoom) setEventError("링크의 방을 찾지 못했습니다. 아래 목록에서 참가할 방을 선택해 주세요.");
         else setEventError("");
@@ -119,7 +119,6 @@ function App() {
       if (!joinedSession.authenticated) throw new Error("입장 세션을 만들지 못했습니다. 행사 링크를 확인해 주세요.");
       setSession(joinedSession);
       setLanguage(nextLanguage);
-      setLanguageNotice(nextLanguage === "ko" ? "표시 언어를 한국어로 선택했습니다." : "Display language set to English.");
     } catch (error) {
       setJoinError(errorText(error));
     } finally {
@@ -191,69 +190,58 @@ function App() {
     }
   }
 
+  const multipleRooms = (eventInfo?.rooms.length ?? 0) > 1;
+
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">행사 참가자 · Event audience</p></div></div>
-        <span className="role-pill">Audience / 참가자</span>
+        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">실시간 자막 · Live captions</p></div></div>
       </header>
-      <section className="page-intro"><p className="eyebrow">Join an event</p><h1>환영합니다 <span className="muted">/ Welcome</span></h1><p className="lede">로그인 없이 방을 선택하고 질문을 남길 수 있습니다. 행사별 안내를 확인하고 편한 언어를 선택하세요.</p></section>
 
       {loadingEvent && <div className="card loading-state" role="status"><span className="loading-dot" />행사 정보 불러오는 중…</div>}
       {eventError && <p className={`notice ${eventInfo ? "warning" : "error"}`} role={eventInfo ? "status" : "alert"}>{eventError}</p>}
-      {joined && eventInfo && selectedRoom && <div className="sticky-context" role="group" aria-label="현재 행사와 방"><strong>{eventInfo.event.name}</strong><span>방 · {selectedRoom.title}</span><span>{language === "ko" ? "한국어" : "English"}</span></div>}
-      {!loadingEvent && !eventInfo && <section className="card"><div className="empty-state"><strong>참가 행사를 찾을 수 없습니다.</strong><p>초대된 공개 행사 링크나 QR 코드로 다시 접속해 주세요.</p></div></section>}
+      {!loadingEvent && !eventInfo && <section className="card"><div className="empty-state"><strong>참가 행사를 찾을 수 없습니다.</strong><p>행사 QR 코드나 링크로 다시 접속해 주세요.</p></div></section>}
 
       {eventInfo && (
         <div className="stack">
           <section className="card" aria-labelledby="event-title">
-            <div className="card-head"><div><p className="section-kicker">Event · 행사</p><h2 id="event-title">{eventInfo.event.name}</h2><p>행사 상태: {eventInfo.event.status}</p></div><span className="status-pill neutral">공개 입장</span></div>
+            <div className="card-head"><div><h2 id="event-title">{eventInfo.event.name}{joined && selectedRoom && <> · {selectedRoom.title}</>}</h2></div></div>
             {eventInfo.rooms.length === 0 ? <div className="empty-state"><strong>참가 가능한 방이 없습니다.</strong><p>행사 운영자에게 방 구성을 확인해 주세요.</p></div> : <>
-              <div className="field"><span className="field-label">참가할 방 선택 · Choose a room</span><div className="room-picker" role="group" aria-label="참가할 행사 방">{eventInfo.rooms.map((room) => <button key={room.id} className="room-choice" type="button" aria-pressed={roomId === room.id} onClick={() => chooseRoom(room.id)}><span><strong>{room.title}</strong><small>방 ID · <span className="mono">{room.id}</span></small></span><span aria-hidden="true">{roomId === room.id ? "✓" : "›"}</span></button>)}</div></div>
-              {selectedRoom && <p className="inline-feedback mt-10">선택한 방 / Selected room: <strong>{selectedRoom.title}</strong></p>}
+              {multipleRooms && <div className="field"><span className="field-label">{selectedRoom ? "방 · Room" : "참가할 방 선택 · Choose a room"}</span><div className="room-picker" role="group" aria-label="참가할 행사 방">{eventInfo.rooms.map((room) => <button key={room.id} className="room-choice" type="button" aria-pressed={roomId === room.id} onClick={() => chooseRoom(room.id)}><strong>{room.title}</strong><span aria-hidden="true">{roomId === room.id ? "✓" : "›"}</span></button>)}</div></div>}
+              {selectedRoom && !joined && <div className="field mt-12">
+                <span className="field-label">자막 언어 · Caption language</span>
+                {joinError && <p className="notice error" role="alert">{joinError}</p>}
+                <div className="language-options" role="group" aria-label="표시 언어 선택">
+                  <button className="language-option" type="button" aria-pressed="false" onClick={() => void joinWithLanguage("ko")} disabled={joiningLanguage !== null}><strong>한국어</strong><span>Korean · 한국어</span></button>
+                  <button className="language-option" type="button" aria-pressed="false" onClick={() => void joinWithLanguage("en")} disabled={joiningLanguage !== null}><strong>English</strong><span>영어 · English</span></button>
+                </div>
+                {joiningLanguage && <div className="loading-state" role="status"><span className="loading-dot" />{joiningLanguage === "ko" ? "한국어로 입장하는 중…" : "Joining in English…"}</div>}
+              </div>}
+              {joined && <div className="field mt-12"><label htmlFor="audience-language">표시 언어 / Language</label><select id="audience-language" className="input" value={language ?? "ko"} disabled={joiningLanguage !== null} onChange={(event) => void joinWithLanguage(event.target.value as Language)}><option value="ko">한국어 / Korean</option><option value="en">English / 영어</option></select></div>}
             </>}
           </section>
 
-          {selectedRoom && !joined && <section className="card" aria-labelledby="language-title">
-            <div className="card-head"><div><p className="section-kicker">Language</p><h2 id="language-title">표시 언어를 선택하세요 <span className="muted">/ Choose your language</span></h2><p>선택 후 계정 없이 행사에 입장합니다.</p></div></div>
-            {joinError && <p className="notice error" role="alert">{joinError}</p>}
-            <div className="language-options" role="group" aria-label="표시 언어 선택">
-              <button className="language-option" type="button" aria-pressed="false" onClick={() => void joinWithLanguage("ko")} disabled={joiningLanguage !== null}><strong>한국어</strong><span>Korean · 한국어</span></button>
-              <button className="language-option" type="button" aria-pressed="false" onClick={() => void joinWithLanguage("en")} disabled={joiningLanguage !== null}><strong>English</strong><span>영어 · English</span></button>
-            </div>
-            {joiningLanguage && <div className="loading-state" role="status"><span className="loading-dot" />{joiningLanguage === "ko" ? "한국어로 입장하는 중…" : "Joining in English…"}</div>}
-          </section>}
-
           {joined && selectedRoom && <>
-            <section className="card" aria-labelledby="joined-title">
-              <div className="field"><label htmlFor="audience-language">표시 언어 / Language</label><select id="audience-language" className="input" value={language ?? "ko"} disabled={joiningLanguage !== null} onChange={(event) => void joinWithLanguage(event.target.value as Language)}><option value="ko">한국어 / Korean</option><option value="en">English / 영어</option></select></div>
-              <div className="card-head"><div><p className="section-kicker">Joined · 입장 완료</p><h2 id="joined-title">{eventInfo.event.name} · {selectedRoom.title}</h2><p>선택 언어 / Language: <strong>{language === "ko" ? "한국어 / Korean" : "English / 영어"}</strong></p></div><span className="status-pill complete">참가 중 · Joined</span></div>
-              {languageNotice && <p className="inline-feedback mt-12" role="status">{languageNotice}</p>}
-            </section>
             {session && language && <RoomAudio key={`${selectedRoom.id}:${language}`} roomId={selectedRoom.id} role="audience" session={session} language={language} onState={(state) => setQuestionsEnabled(state.questions_enabled)} />}
 
-            {!questionsEnabled && <section className="card" aria-labelledby="ask-title"><div className="card-head"><div><p className="section-kicker">Questions</p><h2 id="ask-title">질문 받지 않음 <span className="muted">/ Questions are closed</span></h2><p>이 행사는 질문을 받지 않습니다. / This event is not taking questions.</p></div></div></section>}
-
-            {questionsEnabled && <><section className="card" aria-labelledby="ask-title">
-              <div className="card-head"><div><p className="section-kicker">Ask a question</p><h2 id="ask-title">질문 남기기 <span className="muted">/ Ask a question</span></h2><p>{selectedRoom.title} 방의 운영자와 발표자가 확인할 수 있습니다.</p></div></div>
+            {questionsEnabled && <section className="card" aria-labelledby="ask-title">
+              <div className="card-head"><div><h2 id="ask-title">질문 <span className="muted">/ Ask a question</span></h2></div></div>
               <form className="form-stack" onSubmit={submitQuestion}>
-                <p className="field-hint">질문 내용은 설정된 외부 AI 제공자에게 전송될 수 있으며 닉네임과 함께 저장됩니다. Question text may be sent to an external AI provider and stored with your nickname.</p>
-                {!hasNickname ? <div className="field"><label htmlFor="audience-nickname">첫 질문의 닉네임 · Nickname for your first question</label><input className="input" id="audience-nickname" value={nickname} onChange={(eventTarget) => setNickname(eventTarget.target.value)} maxLength={80} autoComplete="nickname" placeholder="예: 민지 / Minji" required /></div> : <div className="notice"><p>질문 닉네임 / Your nickname: <strong>{nickname}</strong></p></div>}
+                {!hasNickname && <div className="field"><label htmlFor="audience-nickname">첫 질문의 닉네임 · Nickname for your first question</label><input className="input" id="audience-nickname" value={nickname} onChange={(eventTarget) => setNickname(eventTarget.target.value)} maxLength={80} autoComplete="nickname" placeholder="예: 민지 / Minji" required /></div>}
                 <div className="field"><label htmlFor="audience-question">질문 · Question</label><textarea className="textarea" id="audience-question" value={questionText} onChange={(eventTarget) => handleQuestionChange(eventTarget.target.value)} maxLength={4000} placeholder="질문을 입력하세요. / Write your question." required /></div>
                 {questionError && <p className="notice error" role="alert">{questionError}</p>}
-                {questionState === "success" && <p className="notice success" role="status">질문을 전송했습니다. 번역 상태는 아래 목록에서 확인할 수 있습니다.</p>}
-                <div className="button-row"><button className="btn btn-primary" type="submit" disabled={questionState === "sending" || !questionText.trim()}>{questionState === "sending" ? "전송 중… / Sending…" : "질문 보내기 / Send question"}</button><span className="field-hint">첫 질문 전송 후 닉네임은 이 참가 세션에서 유지됩니다.</span></div>
+                {questionState === "success" && <p className="notice success" role="status">질문을 전송했습니다. / Question sent.</p>}
+                <div className="button-row"><button className="btn btn-primary" type="submit" disabled={questionState === "sending" || !questionText.trim()}>{questionState === "sending" ? "전송 중… / Sending…" : "질문 보내기 / Send question"}</button></div>
+                <p className="field-hint">질문은 {hasNickname ? <>닉네임 <strong>{nickname}</strong>과 함께 </> : "닉네임과 함께 "}저장되고 번역을 위해 외부 AI 제공자에게 전송될 수 있습니다. / Questions are stored with your nickname and may be sent to an AI provider for translation.</p>
               </form>
-            </section>
-
-            <section className="card" aria-labelledby="my-questions-title">
-              <div className="card-head"><div><p className="section-kicker">Your questions</p><h2 id="my-questions-title">내 질문</h2><p>이 목록은 이 브라우저에서 전송한 질문의 응답입니다.</p></div></div>
-              {myQuestions.length === 0 ? <div className="empty-state"><strong>아직 보낸 질문이 없습니다.</strong><p>질문을 보내면 전송 및 번역 상태가 여기에 나타납니다.</p></div> : <ul className="question-list">{myQuestions.map((question) => <li className="question-card" key={question.id}><div className="question-topline"><div className="question-copy"><strong>{question.nickname || nickname || "참가자"}</strong><div className="question-meta"><span>{question.status}</span><span className={`status-pill ${translationTone(question.translation_status)}`}>{translationLabel(question.translation_status)}</span></div></div></div><p className="question-text">{question.source_text ?? questionText}</p>{question.translated_text && <p className="question-translation">{question.translated_text}</p>}</li>)}</ul>}
-            </section></>}
+              {myQuestions.length > 0 && <>
+                <h3 className="mt-12" id="my-questions-title">내 질문 <span className="muted">/ Your questions</span></h3>
+                <ul className="question-list" aria-labelledby="my-questions-title">{myQuestions.map((question) => <li className="question-card" key={question.id}><p className="question-text">{question.source_text ?? questionText}</p>{question.translated_text && <p className="question-translation">{question.translated_text}</p>}{(question.translation_status === "pending" || question.translation_status === "failed") && <div className="question-meta"><span className={`status-pill ${translationTone(question.translation_status)}`}>{translationLabel(question.translation_status)}</span></div>}</li>)}</ul>
+              </>}
+            </section>}
           </>}
         </div>
       )}
-      <footer className="app-footer"><p className="muted small">로그인 없이 참여할 수 있으며, 질문을 보낼 때만 닉네임이 필요합니다.</p></footer>
     </main>
   );
 }
