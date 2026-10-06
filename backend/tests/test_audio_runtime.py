@@ -838,7 +838,7 @@ async def test_failed_utterance_transcription_is_skipped_until_failures_repeat(m
 
     async def transcribe(pcm, rate):
         if outcomes.pop(0) == "fail":
-            raise TimedAudioError("invalid_words")
+            raise TimedAudioError("transcription_failed")
         return [TimedSpan(0, len(pcm) // 2, "en", "kept")]
 
     provider.transcribe = transcribe
@@ -858,6 +858,35 @@ async def test_failed_utterance_transcription_is_skipped_until_failures_repeat(m
     finally:
         with pytest.raises(BaseExceptionGroup):
             await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_utterance_content_errors_never_stop_interpretation(monkeypatch):
+    from app.translation.timed import TimedAudioError
+
+    runtime, source, provider, rooms = await open_runtime(monkeypatch)
+    korean = runtime.hub.subscribe("room", "ko")
+    outcomes = ["invalid_timestamps", "invalid_words", "empty_language_group", "invalid_timestamps", "ok"]
+
+    async def transcribe(pcm, rate):
+        outcome = outcomes.pop(0)
+        if outcome != "ok":
+            raise TimedAudioError(outcome)
+        return [TimedSpan(0, len(pcm) // 2, "en", "kept")]
+
+    provider.transcribe = transcribe
+    try:
+        enqueue_chunks(source, 3)
+        await asyncio.wait_for(source.queue.join(), 2)
+        enqueue_chunks(source, 2)
+        await asyncio.wait_for(source.queue.join(), 2)
+        rows = [korean.queue.get_nowait() for _ in range(korean.queue.qsize())]
+        kinds = [row["type"] for row in rows if row["type"] in ("gap", "caption")]
+        assert kinds == ["gap", "gap", "gap", "gap", "caption"]
+        assert rooms.running and source.active
+        assert runtime.status("room")["error"] is None
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.asyncio

@@ -139,13 +139,23 @@ def _field(value: Any, name: str) -> Any:
 
 
 def _read_native_words(
-    response: Any, duration: float, *, allow_empty: bool = False,
+    response: Any, duration: float, *, allow_empty: bool = False, repair: bool = False,
 ) -> list[_Word]:
+    """Whisper's word timings, validated.
+
+    With ``repair``, ordering slips Whisper routinely produces on real speech
+    (overlapping or repeated intervals, a word starting before the previous one
+    ends, an end a little past the clip) are clamped into a monotonic,
+    non-overlapping sequence inside the clip instead of discarding the whole
+    utterance. Timings that are not numbers, are negative, or end before they
+    start are still rejected.
+    """
     raw_words = _field(response, "words")
     if not isinstance(raw_words, (list, tuple)) or (not raw_words and not allow_empty):
         raise TimedAudioError("invalid_words")
 
     words: list[_Word] = []
+    repaired = 0
     previous_start = -1.0
     previous_end = -1.0
     previous_interval: tuple[float, float] | None = None
@@ -164,6 +174,14 @@ def _read_native_words(
             raise TimedAudioError("invalid_words")
         start = float(raw_start)
         end = float(raw_end)
+        if repair and math.isfinite(start) and math.isfinite(end) and 0 <= start <= end:
+            clamped_start = min(max(start, previous_end, 0.0), duration)
+            clamped_end = min(max(end, clamped_start), duration)
+            if (clamped_start, clamped_end) != (start, end):
+                repaired += 1
+            words.append(_Word(text=text, start=clamped_start, end=clamped_end))
+            previous_end = clamped_end
+            continue
         interval = (start, end)
         if (
             not math.isfinite(start)
@@ -180,6 +198,8 @@ def _read_native_words(
         previous_start = start
         previous_end = end
         previous_interval = interval
+    if repaired:
+        log.info("Repaired %d out-of-order word timestamps", repaired)
     return words
 
 
@@ -539,7 +559,7 @@ class OpenAITimedInterpreter:
             pcm, granularities=["word"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS, prompt=prompt,
         )
         # Breath or noise committed as an utterance yields no words: no caption.
-        words = _clean_words(_read_native_words(response, duration, allow_empty=True), vocabulary)
+        words = _clean_words(_read_native_words(response, duration, allow_empty=True, repair=True), vocabulary)
         if not words:
             return []
         levels = _frame_rms(pcm)

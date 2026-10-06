@@ -152,26 +152,50 @@ async def test_transcribe_uses_unfixed_whisper_word_times_and_contextual_labels(
 @pytest.mark.parametrize(
     "words",
     [
-        [
-            {"word": " first", "start": 0.1, "end": 0.4},
-            {"word": " duplicate", "start": 0.1, "end": 0.4},
-        ],
-        [
-            {"word": " later", "start": 0.4, "end": 0.6},
-            {"word": " backwards", "start": 0.2, "end": 0.3},
-        ],
-        [{"word": " outside", "start": 0.1, "end": 1.1}],
         [{"word": " nonfinite", "start": 0.0, "end": math.nan}],
+        [{"word": " negative", "start": -0.2, "end": 0.3}],
+        [{"word": " reversed", "start": 0.5, "end": 0.2}],
     ],
-    ids=["duplicate-interval", "backward-interval", "out-of-bounds", "nonfinite"],
+    ids=["nonfinite", "negative", "ends-before-start"],
 )
-async def test_transcribe_rejects_fake_or_invalid_native_timestamps(monkeypatch, words):
+async def test_transcribe_rejects_unusable_native_timestamps(monkeypatch, words):
     interpreter, _ = _interpreter(monkeypatch, words, _labels(*(["en"] * len(words))))
 
     with pytest.raises(TimedAudioError) as error:
         await interpreter.transcribe(b"\x00\x00" * SAMPLE_RATE)
 
     assert error.value.code == "invalid_timestamps"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("words", "expected"),
+    [
+        (
+            [{"word": " first", "start": 0.1, "end": 0.4}, {"word": " duplicate", "start": 0.1, "end": 0.4}],
+            [(0.1, 0.4), (0.4, 0.4)],
+        ),
+        (
+            [{"word": " later", "start": 0.4, "end": 0.6}, {"word": " backwards", "start": 0.2, "end": 0.3}],
+            [(0.4, 0.6), (0.6, 0.6)],
+        ),
+        (
+            [{"word": " one", "start": 0.0, "end": 0.5}, {"word": " overlap", "start": 0.3, "end": 0.8}],
+            [(0.0, 0.5), (0.5, 0.8)],
+        ),
+        ([{"word": " outside", "start": 0.1, "end": 1.1}], [(0.1, 1.0)]),
+    ],
+    ids=["duplicate-interval", "backward-interval", "overlap", "past-the-clip"],
+)
+def test_out_of_order_whisper_timestamps_are_repaired_not_fatal(words, expected):
+    from app.translation.providers.openai_timed import _read_native_words
+
+    repaired = _read_native_words({"words": words}, 1.0, repair=True)
+
+    assert [(word.start, word.end) for word in repaired] == expected
+    assert [word.text for word in repaired] == [word["word"] for word in words]
+    with pytest.raises(TimedAudioError):
+        _read_native_words({"words": words}, 1.0)
 
 
 @pytest.mark.asyncio

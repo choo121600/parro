@@ -59,6 +59,12 @@ TRANSCRIBE_CONCURRENCY = 3
 # A single utterance whose transcription fails is skipped with a gap; this many
 # consecutive failures mean the provider is unusable and stop interpretation.
 MAX_CONSECUTIVE_TRANSCRIPTION_FAILURES = 3
+# Errors about one utterance's content (odd word timings, unusable language
+# labels) say nothing about whether the provider is reachable: the utterance is
+# skipped but never counts toward stopping interpretation.
+UTTERANCE_CONTENT_ERRORS = frozenset(
+    {"invalid_words", "invalid_timestamps", "invalid_language_labels", "empty_language_group"}
+)
 
 
 @dataclass
@@ -421,9 +427,10 @@ class AudioRuntime:
                         except (TimedAudioError, TimeoutError) as error:
                             # One utterance's transcription/translation failing skips only
                             # that utterance; repeated failure means the provider is down.
-                            failures += 1
-                            if failures >= MAX_CONSECUTIVE_TRANSCRIPTION_FAILURES:
-                                raise
+                            if getattr(error, "code", None) not in UTTERANCE_CONTENT_ERRORS:
+                                failures += 1
+                                if failures >= MAX_CONSECUTIVE_TRANSCRIPTION_FAILURES:
+                                    raise
                             log.warning("Utterance skipped (%s)", getattr(error, "code", type(error).__name__))
                             await guard()
                             for language in ("en", "ko"):
