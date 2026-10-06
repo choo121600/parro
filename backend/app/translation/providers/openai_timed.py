@@ -416,6 +416,100 @@ def _vocabulary_prompt(vocabulary: Sequence[str]) -> str:
     return ("Glossary: " + ", ".join(words) + ".")[:800] if words else ""
 
 
+# A transcript run reproducing this much of the recognition prompt is the prompt, not speech.
+_ECHO_MIN_ENTRIES = 3
+_ECHO_MIN_TOKENS_FOR_TWO_ENTRIES = 4
+# A phrase of up to this many words said this many times in a row is a decoding loop.
+_LOOP_MAX_PHRASE_WORDS = 4
+_LOOP_MIN_REPEATS = 3
+
+
+def _speech_tokens(texts: Sequence[str]) -> list[str]:
+    return [_normalized(text) for text in texts]
+
+
+def _prompt_echo_mask(tokens: list[str], vocabulary: Sequence[str]) -> list[bool]:
+    """Mark tokens that repeat the glossary prompt instead of transcribing speech.
+
+    Whisper reproduces its prompt verbatim on quiet, short or unclear audio
+    (e.g. "Airflow, Dag, Airflow Korea User Group"). A run is the prompt when it
+    walks through several glossary entries in prompt order, or includes the
+    prompt's "Glossary" label next to a term; a single term said once is speech.
+    """
+    prompt: list[tuple[str, int]] = [("glossary", -1)]
+    for entry, word in enumerate(word for word in vocabulary if word.strip()):
+        prompt.extend((token, entry) for token in _speech_tokens(word.split()) if token)
+    echo = [False] * len(tokens)
+    for start in range(len(tokens)):
+        best = 0
+        for offset in range(len(prompt)):
+            length = 0
+            while (start + length < len(tokens) and offset + length < len(prompt)
+                   and tokens[start + length] and tokens[start + length] == prompt[offset + length][0]):
+                length += 1
+            if length < 2:
+                continue
+            entries = {entry for _, entry in prompt[offset:offset + length]}
+            labelled = -1 in entries
+            terms = len(entries - {-1})
+            if (labelled or terms >= _ECHO_MIN_ENTRIES
+                    or (terms >= 2 and length >= _ECHO_MIN_TOKENS_FOR_TWO_ENTRIES)):
+                best = max(best, length)
+        for index in range(start, start + best):
+            echo[index] = True
+    return echo
+
+
+def _loop_mask(tokens: list[str]) -> list[bool]:
+    """Mark the extra copies of a short phrase repeated several times in a row."""
+    extra = [False] * len(tokens)
+    start = 0
+    while start < len(tokens):
+        advanced = False
+        for size in range(1, _LOOP_MAX_PHRASE_WORDS + 1):
+            phrase = tokens[start:start + size]
+            if len(phrase) < size or not all(phrase):
+                break
+            repeats = 1
+            while tokens[start + repeats * size:start + (repeats + 1) * size] == phrase:
+                repeats += 1
+            if repeats >= _LOOP_MIN_REPEATS:
+                for index in range(start + size, start + repeats * size):
+                    extra[index] = True
+                start += repeats * size
+                advanced = True
+                break
+        if not advanced:
+            start += 1
+    return extra
+
+
+def _clean_hallucinations(texts: Sequence[str], vocabulary: Sequence[str]) -> list[bool]:
+    """Keep-mask dropping glossary-prompt echoes and decoding loops from a transcript."""
+    tokens = _speech_tokens(texts)
+    echo = _prompt_echo_mask(tokens, vocabulary) if vocabulary else [False] * len(tokens)
+    kept = [index for index in range(len(tokens)) if not echo[index]]
+    loop = _loop_mask([tokens[index] for index in kept])
+    keep = [False] * len(tokens)
+    for position, index in enumerate(kept):
+        keep[index] = not loop[position]
+    return keep
+
+
+def _clean_words(words: list[_Word], vocabulary: Sequence[str]) -> list[_Word]:
+    keep = _clean_hallucinations([word.text for word in words], vocabulary)
+    cleaned = [word for word, kept in zip(words, keep, strict=True) if kept]
+    if len(cleaned) < len(words):
+        log.warning("Dropped %d hallucinated words (prompt echo or repetition)", len(words) - len(cleaned))
+    return cleaned
+
+
+def _clean_text(text: str, vocabulary: Sequence[str]) -> str:
+    parts = text.split()
+    keep = _clean_hallucinations(parts, vocabulary)
+    return " ".join(part for part, kept in zip(parts, keep, strict=True) if kept)
+
+
 class OpenAITimedInterpreter:
     """Whisper timed STT plus contextual language labels and text/PCM output."""
 
@@ -445,7 +539,7 @@ class OpenAITimedInterpreter:
             pcm, granularities=["word"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS, prompt=prompt,
         )
         # Breath or noise committed as an utterance yields no words: no caption.
-        words = _read_native_words(response, duration, allow_empty=True)
+        words = _clean_words(_read_native_words(response, duration, allow_empty=True), vocabulary)
         if not words:
             return []
         levels = _frame_rms(pcm)
@@ -464,6 +558,8 @@ class OpenAITimedInterpreter:
                 recovered = await self._recover_regions(
                     pcm, words, regions, min(_TRANSCRIPTION_TIMEOUT_SECONDS, budget), prompt,
                 )
+                # Short gap clips are where Whisper most often repeats its prompt.
+                recovered = _clean_words(recovered, vocabulary)
         tagged = sorted(
             [*((word, False) for word in words), *((word, True) for word in recovered)],
             key=lambda item: (item[0].start, item[0].end),
@@ -628,7 +724,8 @@ class OpenAITimedInterpreter:
         words = vocabulary or (lambda: ())
 
         async def transcribe(pcm: bytes) -> str:
-            return await self._transcribe_draft(pcm, _vocabulary_prompt(tuple(words())))
+            terms = tuple(words())
+            return _clean_text(await self._transcribe_draft(pcm, _vocabulary_prompt(terms)), terms)
 
         return CumulativeDraftStream(transcribe)
 

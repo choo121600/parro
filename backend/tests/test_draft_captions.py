@@ -371,3 +371,28 @@ async def test_draft_translation_uses_the_event_glossary_from_the_start(monkeypa
         assert list(provider.vocabulary()) == ["Airflow"]  # Recognition hints for the draft stream.
     finally:
         await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_draft_text_drops_glossary_prompt_echo(monkeypatch):
+    from app.translation.providers.openai_timed import OpenAITimedInterpreter
+
+    interpreter = OpenAITimedInterpreter("test-key")
+    answers = iter(["Glossary: Airflow, DAG.", "오늘 Airflow DAG 이야기"])
+
+    async def transcribe_draft(pcm, prompt, model="gpt-4o-mini-transcribe"):
+        return next(answers)
+
+    monkeypatch.setattr(interpreter, "_transcribe_draft", transcribe_draft)
+    stream = interpreter.open_draft_stream(lambda: ["Airflow", "DAG"])
+    updates = stream.updates()
+    try:
+        pending = asyncio.ensure_future(anext(updates))
+        await stream.push(tone(0.5))  # The echo-only draft is dropped instead of shown.
+        await asyncio.sleep(0.1)
+        assert not pending.done()
+        await stream.push(tone(0.5))
+        update = await asyncio.wait_for(pending, 1)
+        assert update.text == "오늘 Airflow DAG 이야기"
+    finally:
+        await stream.close()

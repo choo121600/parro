@@ -979,3 +979,51 @@ async def test_glossary_vocabulary_is_sent_as_the_recognition_prompt(monkeypatch
     with_glossary = len(prompts) // 2
     assert prompts[:with_glossary] == ["Glossary: Airflow, 대그."] * with_glossary
     assert prompts[with_glossary:] == [None] * with_glossary
+
+
+GLOSSARY_TERMS = ["Airflow", "Dag", "Airflow Korea User Group", "Airflow 한국 사용자 모임"]
+
+
+@pytest.mark.parametrize(("heard", "kept"), [
+    # Whisper reads the prompt back on quiet audio: the whole list, a labelled term, or a run of terms.
+    ("Airflow, Dag, Airflow Korea User Group, Airflow 한국 사용자 모임.", ""),
+    ("Glossary: Airflow.", ""),
+    ("오늘은 Airflow Korea User Group, Airflow 한국 사용자 모임 소개입니다", "오늘은 소개입니다"),
+    # Terms really said once, or two short terms in a row, are speech.
+    ("Airflow Korea User Group에서 Airflow 이야기를 합니다", "Airflow Korea User Group에서 Airflow 이야기를 합니다"),
+    ("Airflow Dag 만들기", "Airflow Dag 만들기"),
+    ("Glossary 정리", "Glossary 정리"),
+    # A decoding loop keeps one copy; a word said twice stays.
+    ("Airflow Airflow Airflow Airflow 시작", "Airflow 시작"),
+    ("감사합니다 감사합니다 감사합니다", "감사합니다"),
+    ("정말 정말 좋아요", "정말 정말 좋아요"),
+    ("한국 사용자 모임 한국 사용자 모임 한국 사용자 모임 입니다", "한국 사용자 모임 입니다"),
+])
+def test_transcript_drops_glossary_prompt_echo_and_loops(heard, kept):
+    assert openai_timed._clean_text(heard, GLOSSARY_TERMS) == kept
+
+
+def test_loop_cleanup_applies_without_a_glossary():
+    assert openai_timed._clean_text("yes yes yes yes", []) == "yes"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_drops_prompt_echo_words(monkeypatch):
+    native_words = _words(
+        (" 오늘", 0.0, 0.3), (" Airflow,", 0.3, 0.5), (" Dag,", 0.5, 0.6),
+        (" Airflow", 0.6, 0.7), (" Korea", 0.7, 0.8), (" User", 0.8, 0.9), (" Group", 0.9, 1.0),
+    )
+    interpreter, client = _interpreter(monkeypatch, native_words, _labels("ko"))
+    spans = await interpreter.transcribe(_voiced([(0.0, 1.0, True)]), vocabulary=GLOSSARY_TERMS)
+
+    assert [span.text for span in spans] == ["오늘"]
+    sent = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
+    assert [item["word"] for item in sent] == [" 오늘"]  # Echo words never reach labelling or translation.
+
+
+@pytest.mark.asyncio
+async def test_transcribe_returns_nothing_when_only_the_prompt_came_back(monkeypatch):
+    native_words = _words((" Glossary:", 0.0, 0.3), (" Airflow.", 0.3, 0.6))
+    interpreter, client = _interpreter(monkeypatch, native_words, _labels())
+    assert await interpreter.transcribe(_voiced([(0.0, 1.0, True)]), vocabulary=GLOSSARY_TERMS) == []
+    assert client.chat.completions.calls == []
