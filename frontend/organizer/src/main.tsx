@@ -300,6 +300,19 @@ function App() {
     }
   }
 
+  async function handleDownloadQr(url: string, label: string) {
+    try {
+      // Print-ready size: the on-screen QR is only 280px.
+      const href = await QRCode.toDataURL(url, { width: 1024, margin: 2, errorCorrectionLevel: "M" });
+      const link = document.createElement("a");
+      link.href = href;
+      link.download = qrFileName(label);
+      link.click();
+    } catch {
+      setQrError("QR 이미지를 만들지 못했습니다. 입장 링크를 복사해 공유할 수 있습니다.");
+    }
+  }
+
   async function handleCopy(key: string, value: string) {
     try {
       await copyText(value);
@@ -461,8 +474,9 @@ function App() {
                     <div className="form-stack">
                       {qrError && <p className="notice error" role="alert">{qrError}</p>}
                       {eventQrUrl && <div className="qr-frame"><img className="qr-image" src={eventQrUrl} alt="행사 전체 입장 QR 코드" /></div>}
+                      {eventQrUrl && <div className="button-row"><button className="btn btn-secondary btn-small" type="button" onClick={() => void handleDownloadQr(eventUrl, event.name)}>행사 QR 이미지 저장</button></div>}
                       <div className="field"><span className="field-label">행사 입장 링크 · 방 선택 가능</span><div className="link-panel"><code>{eventUrl}</code><button className="btn btn-secondary btn-small" type="button" onClick={() => void handleCopy("event", eventUrl)}>행사 링크 복사</button></div><p className="inline-feedback" role="status" aria-live="polite">{copyState.event ?? ""}</p></div>
-                      <div className="qr-layout"><div className="qr-frame">{qrUrl ? <img className="qr-image" src={qrUrl} alt={`${selectedRoom.title} 입장 QR 코드`} /> : <span className="muted small" role="status">QR 준비 중…</span>}</div><div className="field"><span className="field-label">{selectedRoom.title} 바로 입장 링크</span><div className="link-panel"><code>{roomUrl}</code><button className="btn btn-secondary btn-small" type="button" onClick={() => void handleCopy("room", roomUrl)}>방 링크 복사</button></div><p className="inline-feedback" role="status" aria-live="polite">{copyState.room ?? ""}</p><span className="field-hint">QR은 선택한 방을 포함한 공개 URL입니다.</span></div></div>
+                      <div className="qr-layout"><div className="qr-frame">{qrUrl ? <img className="qr-image" src={qrUrl} alt={`${selectedRoom.title} 입장 QR 코드`} /> : <span className="muted small" role="status">QR 준비 중…</span>}</div><div className="field"><span className="field-label">{selectedRoom.title} 바로 입장 링크</span><div className="link-panel"><code>{roomUrl}</code><button className="btn btn-secondary btn-small" type="button" onClick={() => void handleCopy("room", roomUrl)}>방 링크 복사</button></div><p className="inline-feedback" role="status" aria-live="polite">{copyState.room ?? ""}</p><span className="field-hint">QR은 선택한 방을 포함한 공개 URL입니다.</span>{qrUrl && <div className="button-row"><button className="btn btn-secondary btn-small" type="button" onClick={() => void handleDownloadQr(roomUrl, `${event.name} ${selectedRoom.title}`)}>방 QR 이미지 저장</button></div>}</div></div>
                     </div>
                   </section>
 
@@ -520,3 +534,8 @@ createRoot(document.getElementById("root")!).render(
     <App />
   </StrictMode>,
 );
+
+function qrFileName(label: string): string {
+  const name = label.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  return `${name || "parro"} QR.png`;
+}

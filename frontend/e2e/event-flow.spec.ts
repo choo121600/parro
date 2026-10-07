@@ -22,6 +22,19 @@ test("three-room event survives refresh, questions stay isolated, invites revoke
   const event = await createEvent(page, "airflow asia meetup browser test");
   expect(event.rooms.map((room) => room.title)).toEqual(["Talk 1", "Talk 2", "Workshop"]);
   await expect(page.getByAltText("행사 전체 입장 QR 코드")).toHaveAttribute("src", /^data:image\/png/);
+  for (const [button, fileName] of [
+    ["행사 QR 이미지 저장", "airflow asia meetup browser test QR.png"],
+    ["방 QR 이미지 저장", "airflow asia meetup browser test Talk 1 QR.png"],
+  ]) {
+    const download = page.waitForEvent("download");
+    await page.getByRole("button", { name: button }).click();
+    const saved = await download;
+    expect(saved.suggestedFilename()).toBe(fileName);
+    const png = await new Response(await saved.createReadStream() as unknown as ReadableStream).arrayBuffer();
+    const header = new DataView(png);
+    expect(header.getUint32(0)).toBe(0x89504e47); // PNG signature
+    expect(header.getUint32(16)).toBeGreaterThanOrEqual(1024); // print-ready width
+  }
   await page.getByRole("button", { name: /^Workshop/ }).click();
   const selectedUrl = page.url();
   await page.reload();

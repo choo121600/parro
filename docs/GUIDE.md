@@ -97,6 +97,7 @@ PARRO_LOAD_LIVE_PROVIDER_AUTHORIZED=0 PARRO_LOAD_LIVE_AUTHORIZED=0 \
 3. **QR·참가 링크**: "참가 링크와 QR"에서
    - **행사 QR**(`/audience/?event=<토큰>`): 청중이 방을 고릅니다.
    - **방 QR**(`/audience/?event=<토큰>&room=<방 ID>`): 해당 방으로 바로 입장합니다.
+   - 각 QR 아래 **QR 이미지 저장** 버튼으로 인쇄용 PNG(1024px, 파일명 `<행사명> [방 이름] QR.png`)를 내려받아 포스터나 슬라이드에 넣을 수 있습니다.
    - QR 생성이 실패하면 링크를 복사해 공유할 수 있습니다.
 4. **연사 초대**: 방을 고르고 "발표자 초대"를 발급합니다. 링크(`/speaker/?room=<방 ID>#invite=<비밀값>`)는 **발급 화면에서 한 번만** 보이므로 연사에게 안전하게 전달합니다.
    - 이 링크를 청중 QR로 절대 공유하지 마십시오.
