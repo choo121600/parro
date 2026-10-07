@@ -119,6 +119,15 @@ def _configured_admins() -> list[tuple[str, str]]:
     return [(username, password_hash), *extra]
 
 
+def admin_fingerprint_is_current(fingerprint: str | None) -> bool:
+    """An admin session lives only while its own account is still configured unchanged."""
+    try:
+        accounts = _configured_admins()
+    except SetupRequiredError:
+        return False
+    return any(hmac.compare_digest(fingerprint or "", _admin_fingerprint(*account)) for account in accounts)
+
+
 class SessionService:
     """Create and validate role-scoped sessions stored only by token hash."""
 
@@ -226,12 +235,7 @@ class SessionService:
 
         role = row["role"]
         if role == "admin":
-            try:
-                fingerprints = [_admin_fingerprint(*account) for account in _configured_admins()]
-            except SetupRequiredError:
-                fingerprints = []
-            # A session lives only while its own account is still configured unchanged.
-            if not any(hmac.compare_digest(row["admin_fingerprint"] or "", fp) for fp in fingerprints):
+            if not admin_fingerprint_is_current(row["admin_fingerprint"]):
                 await self.conn.execute(
                     "UPDATE access_sessions SET revoked_at=COALESCE(revoked_at, ?) WHERE id=?",
                     (_timestamp(now), row["id"]),

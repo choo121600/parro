@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import hmac
-import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import AsyncIterator
 
 import aiosqlite
+
+from app.auth import admin_fingerprint_is_current
 from anyio import CancelScope
 
 _CONTROL_LEASE = timedelta(seconds=60)
@@ -127,15 +126,6 @@ class RoomService:
         )
         return await cursor.fetchone()
 
-    @staticmethod
-    def _admin_fingerprint_is_current(row: aiosqlite.Row) -> bool:
-        username = os.environ.get("PARRO_ADMIN_USERNAME")
-        password_hash = os.environ.get("PARRO_ADMIN_PASSWORD_HASH")
-        if not username or not password_hash:
-            return False
-        fingerprint = hashlib.sha256(f"{username}\0{password_hash}".encode("utf-8")).hexdigest()
-        return hmac.compare_digest(row["admin_fingerprint"] or "", fingerprint)
-
     @classmethod
     def _speaker_session_is_live(
         cls, row: aiosqlite.Row | None, room_id: str, event_id: str, now: datetime
@@ -166,7 +156,7 @@ class RoomService:
             and row["room_id"] is None
             and row["participant_id"] is None
             and row["invite_id"] is None
-            and cls._admin_fingerprint_is_current(row)
+            and admin_fingerprint_is_current(row["admin_fingerprint"])
         )
 
     async def _reconcile(self, room_id: str, event_id: str, now: datetime) -> None:

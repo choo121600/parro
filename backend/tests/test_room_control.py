@@ -386,3 +386,26 @@ async def test_stop_and_release_both_fence_old_source_generation(room_context):
     assert released["source_owner_id"] is None
     assert released["source_generation"] == stopped["source_generation"] + 1
     assert released["source_ready"] is False
+
+
+@pytest.mark.asyncio
+async def test_extra_administrator_session_controls_rooms(room_context, monkeypatch):
+    from argon2 import PasswordHasher
+
+    monkeypatch.setenv(
+        "PARRO_EXTRA_ADMINS",
+        "airflowkrug:" + PasswordHasher(time_cost=1, memory_cost=8, parallelism=1).hash("krug password"),
+    )
+    service = room_context["service"]
+    room_id = room_context["room_id"]
+    issuance = await room_context["sessions"].login("airflowkrug", "krug password")
+
+    snapshot = await service.state(room_id, issuance["id"])
+    assert snapshot["control_holder"] == "admin"
+    # Authorized: the command reaches the room's own rules instead of a permission error.
+    with pytest.raises(RoomConflictError, match="source must be ready"):
+        await service.command(room_id, issuance["id"], 0, "start-krug", "start")
+
+    monkeypatch.delenv("PARRO_EXTRA_ADMINS")
+    with pytest.raises(PermissionError):
+        await service.state(room_id, issuance["id"])
