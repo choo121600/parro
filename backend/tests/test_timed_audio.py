@@ -1140,3 +1140,34 @@ def test_a_sentence_repeated_three_times_keeps_one_copy():
     sentence = "오늘 발표에 와 주셔서 정말 감사합니다"
     assert openai_timed._clean_text(" ".join([sentence] * 3), ()) == sentence
     assert openai_timed._clean_text(" ".join([sentence] * 2), ()) == " ".join([sentence] * 2)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("한국어 · 자막 제공 및 자막 제공 배달의민족", ""),
+        ("오늘 발표를 시작합니다 자막 제공 배달의민족", "오늘 발표를 시작합니다"),
+        ("Subtitle provided by Baedal Minjok.", ""),
+        ("배달의민족 사례를 소개합니다. 시청해 주셔서 감사합니다.", "배달의민족 사례를 소개합니다."),
+    ],
+)
+def test_credit_sentences_drop_from_the_phrase_to_the_sentence_end(text, expected):
+    assert openai_timed._clean_text(text, ()) == expected
+
+
+@pytest.mark.asyncio
+async def test_credit_words_are_dropped_even_when_segments_miss_them(monkeypatch):
+    words = [
+        {"word": " 안녕하세요.", "start": 0.0, "end": 0.4},
+        {"word": " 자막", "start": 0.5, "end": 0.6},
+        {"word": " 제공", "start": 0.6, "end": 0.7},
+        {"word": " 배달의민족", "start": 0.7, "end": 0.9},
+    ]
+    interpreter, client = _interpreter(monkeypatch, words, _labels("ko"))
+    client.audio.transcriptions.response = SimpleNamespace(
+        words=words, segments=[_text_segment(0.0, 1.0, " 안녕하세요.")],
+    )
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [span.text for span in spans] == ["안녕하세요."]

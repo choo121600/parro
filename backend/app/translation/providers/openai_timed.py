@@ -322,7 +322,7 @@ _KNOWN_HALLUCINATIONS = (
     "시청해주셔서감사합니다", "시청해주셔서고맙습니다", "구독과좋아요", "구독좋아요",
     "다음영상에서만나요", "mbc뉴스", "kbs뉴스", "sbs뉴스",
     "thankyouforwatching", "thanksforwatching", "subtitlesby", "amaraorg",
-    "pleasesubscribe", "likeandsubscribe", "transcribedby",
+    "pleasesubscribe", "likeandsubscribe", "transcribedby", "subtitleprovidedby", "subtitlesprovidedby",
     "ご視聴ありがとうございました", "ご視聴ありがとうございます", "チャンネル登録",
     "请不吝点赞", "明镜与点点栏目", "字幕由amara", "untertitelimauftrag", "untertiteldeszdf",
 )
@@ -574,11 +574,44 @@ def _loop_mask(tokens: list[str]) -> list[bool]:
     return extra
 
 
+def _invented_phrase_mask(texts: Sequence[str]) -> list[bool]:
+    """Mark a known invented phrase and the rest of its sentence.
+
+    Credits such as "한국어 자막 제공 및 자막 제공 배달의민족" trail off with a
+    sponsor name that is not in any list, so everything from the first known
+    phrase to the end of the sentence goes; speech before it in the sentence stays.
+    """
+    marks = [False] * len(texts)
+    start = 0
+    for index, text in enumerate(texts):
+        last = index == len(texts) - 1
+        if not (last or text.rstrip().endswith((".", "!", "?", "。"))):
+            continue
+        offsets: list[int] = []
+        joined = ""
+        for word in texts[start:index + 1]:
+            offsets.append(len(joined))
+            joined += _normalized(word)
+        hits = [found for phrase in _KNOWN_HALLUCINATIONS if (found := joined.find(phrase)) >= 0]
+        if hits:
+            first = min(hits)
+            begin = start + max(position for position, offset in enumerate(offsets) if offset <= first)
+            for marked in range(begin, index + 1):
+                marks[marked] = True
+        start = index + 1
+    return marks
+
+
 def _clean_hallucinations(texts: Sequence[str], vocabulary: Sequence[str]) -> list[bool]:
-    """Keep-mask dropping sound-effect captions, glossary-prompt echoes and decoding loops."""
+    """Keep-mask dropping invented credits, sound captions, glossary-prompt echoes and loops."""
     tokens = _speech_tokens(texts)
     echo = _prompt_echo_mask(tokens, vocabulary) if vocabulary else [False] * len(tokens)
-    echo = [dropped or annotation for dropped, annotation in zip(echo, _annotation_mask(texts), strict=True)]
+    echo = [
+        dropped or annotation or invented
+        for dropped, annotation, invented in zip(
+            echo, _annotation_mask(texts), _invented_phrase_mask(texts), strict=True,
+        )
+    ]
     kept = [index for index in range(len(tokens)) if not echo[index]]
     loop = _loop_mask([tokens[index] for index in kept])
     keep = [False] * len(tokens)
@@ -591,14 +624,11 @@ def _clean_words(words: list[_Word], vocabulary: Sequence[str]) -> list[_Word]:
     keep = _clean_hallucinations([word.text for word in words], vocabulary)
     cleaned = [word for word, kept in zip(words, keep, strict=True) if kept]
     if len(cleaned) < len(words):
-        log.warning("Dropped %d hallucinated words (prompt echo or repetition)", len(words) - len(cleaned))
+        log.warning("Dropped %d hallucinated words (credit, sound caption, prompt echo or repetition)", len(words) - len(cleaned))
     return cleaned
 
 
 def _clean_text(text: str, vocabulary: Sequence[str]) -> str:
-    # Drafts carry no segments: drop whole sentences containing a known invented phrase.
-    sentences = re.split(r"(?<=[.!?。])\s+", text)
-    text = " ".join(sentence for sentence in sentences if not _is_known_hallucination(sentence))
     parts = text.split()
     keep = _clean_hallucinations(parts, vocabulary)
     return " ".join(part for part, kept in zip(parts, keep, strict=True) if kept)
