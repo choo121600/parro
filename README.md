@@ -1,9 +1,20 @@
-# Parro
+<p align="center">
+  <img src="docs/assets/parro-logo.png" alt="Parro logo" width="160" />
+</p>
 
-Browser-first English ↔ Korean interpretation for events, with organizer,
-speaker, and audience interfaces. Apache-2.0.
+<h1 align="center">Parro</h1>
 
-한국어 운영 가이드: [docs/GUIDE.md](docs/GUIDE.md)
+<p align="center">
+  Browser-first English ↔ Korean interpretation for events,<br />
+  with organizer, speaker, and audience interfaces.
+</p>
+
+<p align="center">
+  <a href="docs/GUIDE.md">한국어 운영 가이드</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/OPERATIONS.md">Operations</a> ·
+  <a href="LICENSE">Apache-2.0</a>
+</p>
 
 ## Current capabilities
 

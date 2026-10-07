@@ -160,7 +160,7 @@ function App() {
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">{t("발표자", "Speaker")}</p></div></div>
+        <div className="brand-lockup"><img className="brand-mark" src="/parro-logo.png" alt="" aria-hidden="true" /><div><p className="brand-name">Parro</p><p className="brand-caption">{t("발표자", "Speaker")}</p></div></div>
       </header>
 
       {sessionLoading && <div className="card loading-state" role="status"><span className="loading-dot" />{t("발표자 세션 확인 중…", "Checking speaker session…")}</div>}

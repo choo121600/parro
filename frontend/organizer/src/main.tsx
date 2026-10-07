@@ -394,7 +394,7 @@ function App() {
     return (
       <main className="app-shell">
         <header className="app-header">
-          <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">행사 운영 콘솔 · Event operations</p></div></div>
+          <div className="brand-lockup"><img className="brand-mark" src="/parro-logo.png" alt="" aria-hidden="true" /><div><p className="brand-name">Parro</p><p className="brand-caption">행사 운영 콘솔 · Event operations</p></div></div>
           <span className="role-pill">Organizer / 관리자</span>
         </header>
         <section className="page-intro"><p className="eyebrow">Organizer access</p><h1>행사를 안전하게 관리하세요</h1><p className="lede">관리자 계정으로 로그인해 행사, 방, 질문과 발표자 초대를 관리합니다.</p></section>
@@ -416,7 +416,7 @@ function App() {
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">행사 운영 콘솔 · Event operations</p></div></div>
+        <div className="brand-lockup"><img className="brand-mark" src="/parro-logo.png" alt="" aria-hidden="true" /><div><p className="brand-name">Parro</p><p className="brand-caption">행사 운영 콘솔 · Event operations</p></div></div>
         <div className="button-row"><span className="role-pill">Organizer / 관리자</span><button className="btn btn-secondary btn-small" type="button" onClick={handleLogout} disabled={inviteBusy || Boolean(hidingQuestion) || creatingEvent}>로그아웃</button></div>
       </header>
       <section className="page-intro"><p className="eyebrow">Event workspace</p><h1>행사와 통역, 질문을 관리하세요</h1><p className="lede">행사별 방 구성, 참가 링크, 발표자 초대, 통역 상태와 공개 Q&amp;A를 한곳에서 관리합니다.</p></section>

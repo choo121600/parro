@@ -198,7 +198,7 @@ function App() {
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div className="brand-lockup"><div className="brand-mark" aria-hidden="true">P</div><div><p className="brand-name">Parro</p><p className="brand-caption">{t("실시간 자막", "Live captions")}</p></div></div>
+        <div className="brand-lockup"><img className="brand-mark" src="/parro-logo.png" alt="" aria-hidden="true" /><div><p className="brand-name">Parro</p><p className="brand-caption">{t("실시간 자막", "Live captions")}</p></div></div>
       </header>
 
       {loadingEvent && <div className="card loading-state" role="status"><span className="loading-dot" />행사 정보 불러오는 중…</div>}

@@ -64,16 +64,10 @@ code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monosp
 
 .brand-lockup { display: flex; align-items: center; gap: 12px; }
 .brand-mark {
-  display: grid;
+  display: block;
   width: 42px;
   height: 42px;
-  place-items: center;
-  border-radius: 14px;
-  background: var(--brand);
-  color: white;
-  font-weight: 800;
-  font-size: 1.2rem;
-  letter-spacing: -.08em;
+  object-fit: contain;
 }
 .brand-name { margin: 0; font-size: 1.08rem; font-weight: 800; letter-spacing: -.04em; }
 .brand-caption { margin: 2px 0 0; color: var(--muted); font-size: .78rem; }
