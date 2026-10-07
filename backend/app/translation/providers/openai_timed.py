@@ -29,6 +29,7 @@ import io
 import json
 import logging
 import math
+import re
 import wave
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -306,8 +307,56 @@ def _non_speech_intervals(response: Any) -> list[tuple[float, float, bool]]:
         if end < start or not 0 <= no_speech <= 1:
             raise TimedAudioError("invalid_words")
         non_speech = no_speech > _NO_SPEECH_PROB and logprob <= _NO_SPEECH_LOGPROB
+        text = _field(raw, "text")
+        if isinstance(text, str) and _is_known_hallucination(text):
+            non_speech = True
         segments.append((float(start), float(end), non_speech))
     return segments
+
+
+# Phrases Whisper is known to invent on silence, music or noise: it was trained on
+# subtitled video whose credits and outros carry them. Normalized (casefold,
+# letters and digits only); a segment containing one is not speech.
+_KNOWN_HALLUCINATIONS = (
+    "자막제공", "자막제작", "자막by", "한국어자막", "영상제공", "배경음악",
+    "시청해주셔서감사합니다", "시청해주셔서고맙습니다", "구독과좋아요", "구독좋아요",
+    "다음영상에서만나요", "mbc뉴스", "kbs뉴스", "sbs뉴스",
+    "thankyouforwatching", "thanksforwatching", "subtitlesby", "amaraorg",
+    "pleasesubscribe", "likeandsubscribe",
+)
+
+
+def _is_known_hallucination(text: str) -> bool:
+    normalized = _normalized(text)
+    return any(phrase in normalized for phrase in _KNOWN_HALLUCINATIONS)
+
+
+def _drop_unspoken_segments(words: list[_Word], response: Any) -> list[_Word]:
+    """Drop primary words in segments Whisper scores as silence or that are a known invented phrase.
+
+    The primary transcription keeps its words when segments are missing or
+    malformed: this is a cleanup, not a validity check.
+    """
+    raw_segments = _field(response, "segments")
+    if not words or not isinstance(raw_segments, (list, tuple)) or not raw_segments:
+        return words
+    segments: list[tuple[float, float, bool]] = []
+    for raw in raw_segments:
+        start, end = _field(raw, "start"), _field(raw, "end")
+        no_speech, logprob = _field(raw, "no_speech_prob"), _field(raw, "avg_logprob")
+        text = _field(raw, "text")
+        if not all(_finite_number(value) for value in (start, end)) or end < start:
+            return words
+        silent = (
+            _finite_number(no_speech) and _finite_number(logprob)
+            and no_speech > _NO_SPEECH_PROB and logprob <= _NO_SPEECH_LOGPROB
+        )
+        invented = isinstance(text, str) and _is_known_hallucination(text)
+        segments.append((float(start), float(end), bool(silent or invented)))
+    kept = _drop_non_speech(words, segments)
+    if len(kept) < len(words):
+        log.warning("Dropped %d words Whisper scored as silence or a known invented phrase", len(words) - len(kept))
+    return kept
 
 
 def _drop_non_speech(words: list[_Word], segments: list[tuple[float, float, bool]]) -> list[_Word]:
@@ -525,6 +574,9 @@ def _clean_words(words: list[_Word], vocabulary: Sequence[str]) -> list[_Word]:
 
 
 def _clean_text(text: str, vocabulary: Sequence[str]) -> str:
+    # Drafts carry no segments: drop whole sentences containing a known invented phrase.
+    sentences = re.split(r"(?<=[.!?。])\s+", text)
+    text = " ".join(sentence for sentence in sentences if not _is_known_hallucination(sentence))
     parts = text.split()
     keep = _clean_hallucinations(parts, vocabulary)
     return " ".join(part for part, kept in zip(parts, keep, strict=True) if kept)
@@ -556,10 +608,11 @@ class OpenAITimedInterpreter:
         deadline = loop.time() + _TRANSCRIBE_DEADLINE_SECONDS
         prompt = _vocabulary_prompt(vocabulary)
         response = await self._request_transcription(
-            pcm, granularities=["word"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS, prompt=prompt,
+            pcm, granularities=["word", "segment"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS, prompt=prompt,
         )
         # Breath or noise committed as an utterance yields no words: no caption.
-        words = _clean_words(_read_native_words(response, duration, allow_empty=True, repair=True), vocabulary)
+        words = _read_native_words(response, duration, allow_empty=True, repair=True)
+        words = _clean_words(_drop_unspoken_segments(words, response), vocabulary)
         if not words:
             return []
         levels = _frame_rms(pcm)

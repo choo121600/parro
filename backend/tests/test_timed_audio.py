@@ -117,7 +117,7 @@ async def test_transcribe_uses_unfixed_whisper_word_times_and_contextual_labels(
     request = client.audio.transcriptions.calls[0]
     assert request["model"] == "whisper-1"
     assert request["response_format"] == "verbose_json"
-    assert request["timestamp_granularities"] == ["word"]
+    assert request["timestamp_granularities"] == ["word", "segment"]
     assert "language" not in request
     filename, wav_payload, content_type = request["file"]
     assert filename == "audio.wav" and content_type == "audio/wav"
@@ -327,9 +327,9 @@ async def test_code_switched_chunk_recovers_dropped_phrases_as_ordered_spans(mon
         pcm[: round(1.05 * SAMPLE_RATE) * 2],
         pcm[round(2.5 * SAMPLE_RATE) * 2:],
     ]
-    # The primary request is unchanged; only recovery asks for segment scores.
+    # Every request asks for segment scores (silence and invented-phrase cleanup).
     assert client.audio.transcriptions.granularities == [
-        ["word"], ["word", "segment"], ["word", "segment"],
+        ["word", "segment"], ["word", "segment"], ["word", "segment"],
     ]
     user_words = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
     assert [word["word"] for word in user_words] == [
@@ -1051,3 +1051,51 @@ async def test_transcribe_returns_nothing_when_only_the_prompt_came_back(monkeyp
     interpreter, client = _interpreter(monkeypatch, native_words, _labels())
     assert await interpreter.transcribe(_voiced([(0.0, 1.0, True)]), vocabulary=GLOSSARY_TERMS) == []
     assert client.chat.completions.calls == []
+
+
+def _text_segment(start: float, end: float, text: str, no_speech: float = 0.05, logprob: float = -0.3) -> dict:
+    return {"start": start, "end": end, "text": text, "no_speech_prob": no_speech, "avg_logprob": logprob}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "segment",
+    [
+        _text_segment(0.5, 1.0, " 자막 제공 배경음악"),
+        _text_segment(0.5, 1.0, " 한국어 자막 제공 및 영상 제공 및 협조해 주신 모든 분들께 감사드립니다"),
+        _text_segment(0.5, 1.0, " 시청해 주셔서 감사합니다"),
+        _text_segment(0.5, 1.0, " Thank you for watching!"),
+        _text_segment(0.5, 1.0, " Thanks", no_speech=0.9, logprob=-1.4),
+    ],
+    ids=["subtitle-credit", "long-credit", "outro", "english-outro", "scored-silence"],
+)
+async def test_primary_transcript_drops_invented_or_silent_segments(monkeypatch, segment):
+    words = [
+        {"word": " Hello", "start": 0.0, "end": 0.2},
+        {"word": " there", "start": 0.2, "end": 0.4},
+        {"word": " 끝", "start": 0.6, "end": 0.9},
+    ]
+    interpreter, client = _interpreter(monkeypatch, words, _labels("en", "en"))
+    client.audio.transcriptions.response = SimpleNamespace(
+        words=words, segments=[_text_segment(0.0, 0.45, " Hello there"), segment],
+    )
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [span.text for span in spans] == ["Hello there"]
+
+
+@pytest.mark.asyncio
+async def test_real_thanks_and_missing_segments_are_kept(monkeypatch):
+    words = [{"word": " 감사합니다", "start": 0.0, "end": 0.5}]
+    interpreter, client = _interpreter(monkeypatch, words, _labels("ko"))
+    client.audio.transcriptions.response = SimpleNamespace(words=words, segments=[_text_segment(0.0, 0.5, " 감사합니다")])
+    assert [span.text for span in await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)] == ["감사합니다"]
+
+    client.audio.transcriptions.response = SimpleNamespace(words=words)
+    assert [span.text for span in await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)] == ["감사합니다"]
+
+
+def test_draft_text_drops_sentences_with_invented_phrases():
+    assert openai_timed._clean_text("오늘 발표를 시작합니다. 자막 제공 배경음악", ()) == "오늘 발표를 시작합니다."
+    assert openai_timed._clean_text("감사합니다", ()) == "감사합니다"
