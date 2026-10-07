@@ -41,6 +41,22 @@ SILENCE_SAMPLES = int(RATE * 0.75)
 MIN_UTTERANCE_SPEECH_SAMPLES = int(RATE * 1.5)
 LONG_SILENCE_SAMPLES = int(RATE * 1.5)
 VOICED_RMS = 180.0
+# Steady room noise (fans, air conditioning, crowd hum) can sit above
+# VOICED_RMS; a frame is voiced only when it also stands this far above the
+# noise floor, which falls fast in pauses and climbs only over tens of seconds,
+# so the gaps between words keep it at the room's quiet level.
+NOISE_FLOOR_MARGIN = 2.5
+NOISE_FLOOR_RISE_SECONDS = 20.0
+NOISE_FLOOR_FALL_SECONDS = 0.1
+# An utterance with less voiced audio than this is a click, cough or noise
+# burst. Whisper invents subtitle credits for such audio, so it is never sent.
+MIN_TRANSCRIBED_SPEECH_SAMPLES = int(RATE * 0.4)
+
+
+def track_noise_floor(floor: float, rms: float, samples: int) -> float:
+    """Follow the quiet level of the input: drops fast in pauses, rises slowly."""
+    seconds = NOISE_FLOOR_FALL_SECONDS if rms < floor else NOISE_FLOOR_RISE_SECONDS
+    return floor + min(1.0, samples / (seconds * RATE)) * (rms - floor)
 
 
 def utterance_ends(silence_samples: int, speech_samples: int, buffered_samples: int) -> bool:
@@ -111,6 +127,7 @@ class MicrophoneInput:
     speech_start: int = 0
     silence_samples: int = 0
     speech_samples: int = 0
+    noise_floor: float = 0.0
     sequence: int = 0
     utterance: int = 0
     drafts: DraftCaptioner | None = None
@@ -284,7 +301,9 @@ class AudioRuntime:
         # This is only a bounded utterance-boundary candidate. Language comes
         # from timed transcription, never from the energy detector.
         signal = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
-        voiced = float(np.sqrt(np.mean(signal * signal))) >= VOICED_RMS
+        rms = float(np.sqrt(np.mean(signal * signal)))
+        voiced = rms >= max(VOICED_RMS, NOISE_FLOOR_MARGIN * source.noise_floor)
+        source.noise_floor = track_noise_floor(source.noise_floor, rms, samples)
         if not source.buffer:
             if not voiced:
                 source.pre_roll.extend(pcm)
@@ -304,6 +323,18 @@ class AudioRuntime:
         if utterance_ends(source.silence_samples, source.speech_samples, len(source.buffer) // 2):
             # A frame may cross the bound: keep the remainder for the next
             # contiguous chunk rather than losing or duplicating any samples.
+            if source.speech_samples < MIN_TRANSCRIBED_SPEECH_SAMPLES:
+                utterance = self._end_utterance(source)
+                if source.drafts:
+                    source.drafts.finalize(utterance)
+                await self._notify(source.room_id, {"type": "caption_draft_clear", "generation": source.generation,
+                                                    "utterance": utterance})
+                log.info("Skipped a %.1fs utterance with %.2fs of voiced audio (noise, not speech)",
+                         len(source.buffer) / 2 / RATE, source.speech_samples / RATE)
+                source.buffer.clear()
+                source.silence_samples = 0
+                source.speech_samples = 0
+                return
             chunk_bytes = min(len(source.buffer), MAX_CHUNK_SAMPLES * 2)
             chunk = SpeechChunk(bytes(source.buffer[:chunk_bytes]), source.speech_start, time.monotonic(),
                                 self._end_utterance(source))

@@ -1093,3 +1093,60 @@ async def test_listening_turned_off_skips_speech_but_keeps_captions_and_follows_
         assert synthesized and source.publisher.published
     finally:
         await runtime.close()
+
+
+async def feed_levels(runtime, source, pattern):
+    """Feed (amplitude, seconds) runs of a constant level as 20 ms frames."""
+    index = source.expected_sequence
+    for amplitude, seconds in pattern:
+        for _ in range(round(seconds * 50)):
+            await runtime.feed(source, {
+                "type": "frame", "sample_rate": 24000, "generation": 1,
+                "sample_count": 480, "sequence": index, "start_sample": index * 480,
+                "pcm": base64.b64encode(int(amplitude).to_bytes(2, "little", signed=True) * 480).decode(),
+            })
+            index += 1
+
+
+@pytest.mark.asyncio
+async def test_clicks_and_steady_room_noise_never_reach_transcription(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    source.opened_at -= 300
+    lengths = []
+
+    async def transcribe(pcm, rate):
+        lengths.append(len(pcm) // 2 / 24000)
+        return [TimedSpan(0, len(pcm) // 2, "en", "sentence")]
+
+    provider.transcribe = transcribe
+    try:
+        # A 0.2 s cough or click in silence is not sent: Whisper invents credits for it.
+        await feed_levels(runtime, source, [(1000, 0.2), (0, 2.0)])
+        await asyncio.sleep(0.05)
+        assert lengths == []
+        # Steady fan noise above the absolute threshold becomes the noise floor
+        # within tens of seconds; after that it is no longer sent ...
+        await feed_levels(runtime, source, [(300, 60.0)])
+        await asyncio.wait_for(source.queue.join(), 2)
+        lengths.clear()
+        await feed_levels(runtime, source, [(300, 30.0)])
+        await asyncio.sleep(0.05)
+        assert lengths == []
+        # ... while speech standing well above it is still transcribed.
+        await feed_levels(runtime, source, [(1500, 2.0), (300, 1.0)])
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert len(lengths) == 1 and lengths[0] == pytest.approx(2.0 + 0.75 + 0.25, abs=0.3)
+    finally:
+        await runtime.close()
+
+
+def test_noise_floor_drops_in_pauses_and_rises_slowly():
+    from app.rooms.runtime import track_noise_floor
+
+    floor = 0.0
+    for _ in range(50):  # 1 s of speech-level audio
+        floor = track_noise_floor(floor, 1500.0, 480)
+    assert floor < 1500.0 / 2.5 * 0.2
+    for _ in range(5):  # a 0.1 s pause between words
+        floor = track_noise_floor(floor, 20.0, 480)
+    assert floor < 40.0

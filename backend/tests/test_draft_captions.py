@@ -97,16 +97,16 @@ async def test_drafts_precede_and_are_replaced_by_the_confirmed_caption(monkeypa
     runtime, source, provider, _ = await draft_runtime(monkeypatch)
     korean = runtime.hub.subscribe("room", "ko")
     try:
-        await speak(runtime, source, voiced_frames=5, silent_frames=0)
+        await speak(runtime, source, voiced_frames=20, silent_frames=0)
         await settle()
         while_speaking = drain(korean)
         drafts = [row for row in while_speaking if row["type"] == "caption_draft"]
         assert drafts and not any(row["type"] == "caption" for row in while_speaking)
         assert {row["utterance"] for row in drafts} == {0}
-        assert drafts[-1]["original_text"] == "draft 0 x5"
+        assert drafts[-1]["original_text"] == "draft 0 x20"
         assert all(row["generation"] == 1 and row["room_id"] == "room" for row in drafts)
 
-        await speak(runtime, source, voiced_frames=0, silent_frames=80, start=5)
+        await speak(runtime, source, voiced_frames=0, silent_frames=80, start=20)
         await asyncio.wait_for(source.queue.join(), 2)
         await settle()
         rows = [row for row in drain(korean) if row["type"].startswith("caption")]
@@ -173,7 +173,7 @@ async def test_draft_failure_never_affects_confirmed_captions(monkeypatch):
     runtime, source, _, rooms = await draft_runtime(monkeypatch, provider)
     korean = runtime.hub.subscribe("room", "ko")
     try:
-        await speak(runtime, source, voiced_frames=5)
+        await speak(runtime, source, voiced_frames=20)
         await asyncio.wait_for(source.queue.join(), 2)
         await settle()
         rows = drain(korean)
