@@ -205,7 +205,7 @@ async def test_transcribe_rejects_model_authored_timing_and_misaligned_label_ind
     interpreter, client = _interpreter(monkeypatch, word, response)
 
     with pytest.raises(TimedAudioError) as error:
-        await interpreter.transcribe(b"\x00\x00" * SAMPLE_RATE)
+        await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
 
     assert error.value.code == "invalid_language_labels"
     schema = client.chat.completions.calls[0]["response_format"]["json_schema"]["schema"]
@@ -215,7 +215,7 @@ async def test_transcribe_rejects_model_authored_timing_and_misaligned_label_ind
     bad_indexes = _labels("en", "ko")
     interpreter, _ = _interpreter(monkeypatch, word, bad_indexes)
     with pytest.raises(TimedAudioError) as error:
-        await interpreter.transcribe(b"\x00\x00" * SAMPLE_RATE)
+        await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
     assert error.value.code == "invalid_language_labels"
 
 
@@ -1171,3 +1171,30 @@ async def test_credit_words_are_dropped_even_when_segments_miss_them(monkeypatch
     spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
 
     assert [span.text for span in spans] == ["안녕하세요."]
+
+
+def _burst(voiced_seconds: float, total_seconds: float = 2.0) -> bytes:
+    voiced = round(voiced_seconds * SAMPLE_RATE)
+    return b"\x10\x20" * voiced + b"\0\0" * (round(total_seconds * SAMPLE_RATE) - voiced)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("voiced", "text", "kept"),
+    [
+        (0.25, " 네.", True),
+        (0.25, " Yes.", True),
+        (0.4, " 와 진짜요?", True),
+        (0.5, " 감사합니다.", True),
+        (0.3, " 한국어 자막 제공 및 자막 제공 배달의민족", False),
+        (0.3, " Subtitle provided by Baedal Minjok.", False),
+        (0.3, " 오늘은 날씨가 정말 좋네요 여러분", False),
+    ],
+)
+async def test_short_replies_stay_but_sentences_longer_than_the_speech_are_dropped(monkeypatch, voiced, text, kept):
+    words = [{"word": " " + part, "start": 0.0, "end": voiced} for part in text.split()]
+    interpreter, _ = _interpreter(monkeypatch, words, _labels(*(["ko"] * len(words))))
+
+    spans = await interpreter.transcribe(_burst(voiced))
+
+    assert bool(spans) is kept

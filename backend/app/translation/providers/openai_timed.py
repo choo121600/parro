@@ -634,6 +634,26 @@ def _clean_text(text: str, vocabulary: Sequence[str]) -> str:
     return " ".join(part for part, kept in zip(parts, keep, strict=True) if kept)
 
 
+# Whisper answers a cough or noise burst with a whole invented sentence
+# ("자막 제공 배달의민족"). A short utterance whose transcript holds more letters
+# than its voiced audio can carry is dropped; real short replies ("네", "와",
+# "Yes") fit easily. Longer utterances are not judged this way.
+_SHORT_UTTERANCE_SECONDS = 1.0
+_MAX_LETTERS_PER_VOICED_SECOND = 15
+_SHORT_UTTERANCE_LETTER_SLACK = 4
+
+
+def _transcript_fits_speech(words: Sequence[_Word], levels: Sequence[float], speech_rms: float) -> bool:
+    voiced = sum(1 for level in levels if level >= speech_rms) * _FRAME_SECONDS
+    if voiced >= _SHORT_UTTERANCE_SECONDS:
+        return True
+    letters = sum(1 for word in words for char in word.text if char.isalnum())
+    if letters <= _SHORT_UTTERANCE_LETTER_SLACK + _MAX_LETTERS_PER_VOICED_SECOND * voiced:
+        return True
+    log.warning("Dropped a %d-letter transcript of %.2fs of voiced audio (invented, not speech)", letters, voiced)
+    return False
+
+
 class OpenAITimedInterpreter:
     """Whisper timed STT plus contextual language labels and text/PCM output."""
 
@@ -670,6 +690,8 @@ class OpenAITimedInterpreter:
         levels = _frame_rms(pcm)
         peak = max(levels)
         speech_rms = max(_SPEECH_RMS_FLOOR, peak * _SPEECH_PEAK_RATIO)
+        if not _transcript_fits_speech(words, levels, speech_rms):
+            return []
         silence_rms = max(_SILENCE_RMS_FLOOR, peak * _SILENCE_PEAK_RATIO)
         words = _bound_stretched_edges(words, _pause_runs(levels, silence_rms))
         regions = _uncovered_speech_regions(words, levels, speech_rms, duration)

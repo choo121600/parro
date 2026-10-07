@@ -48,9 +48,9 @@ VOICED_RMS = 180.0
 NOISE_FLOOR_MARGIN = 2.5
 NOISE_FLOOR_RISE_SECONDS = 20.0
 NOISE_FLOOR_FALL_SECONDS = 0.1
-# An utterance with less voiced audio than this is a click, cough or noise
-# burst. Whisper invents subtitle credits for such audio, so it is never sent.
-MIN_TRANSCRIBED_SPEECH_SAMPLES = int(RATE * 0.4)
+# An utterance with less voiced audio than this is a click or mic bump and is
+# never sent. Short replies ("네", "Yes", "와") hold more than this.
+MIN_TRANSCRIBED_SPEECH_SAMPLES = int(RATE * 0.15)
 
 
 def track_noise_floor(floor: float, rms: float, samples: int) -> float:

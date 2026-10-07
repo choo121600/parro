@@ -1120,10 +1120,15 @@ async def test_clicks_and_steady_room_noise_never_reach_transcription(monkeypatc
 
     provider.transcribe = transcribe
     try:
-        # A 0.2 s cough or click in silence is not sent: Whisper invents credits for it.
-        await feed_levels(runtime, source, [(1000, 0.2), (0, 2.0)])
+        # A 0.1 s click or mic bump in silence is not sent: Whisper invents credits for it.
+        await feed_levels(runtime, source, [(1000, 0.1), (0, 2.0)])
         await asyncio.sleep(0.05)
         assert lengths == []
+        # A short reply ("네", 0.25 s) is sent.
+        await feed_levels(runtime, source, [(1000, 0.25), (0, 2.0)])
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert len(lengths) == 1
+        lengths.clear()
         # Steady fan noise above the absolute threshold becomes the noise floor
         # within tens of seconds; after that it is no longer sent ...
         await feed_levels(runtime, source, [(300, 60.0)])
@@ -1150,3 +1155,4 @@ def test_noise_floor_drops_in_pauses_and_rises_slowly():
     for _ in range(5):  # a 0.1 s pause between words
         floor = track_noise_floor(floor, 20.0, 480)
     assert floor < 40.0
+
