@@ -322,13 +322,32 @@ _KNOWN_HALLUCINATIONS = (
     "시청해주셔서감사합니다", "시청해주셔서고맙습니다", "구독과좋아요", "구독좋아요",
     "다음영상에서만나요", "mbc뉴스", "kbs뉴스", "sbs뉴스",
     "thankyouforwatching", "thanksforwatching", "subtitlesby", "amaraorg",
-    "pleasesubscribe", "likeandsubscribe",
+    "pleasesubscribe", "likeandsubscribe", "transcribedby",
+    "ご視聴ありがとうございました", "ご視聴ありがとうございます", "チャンネル登録",
+    "请不吝点赞", "明镜与点点栏目", "字幕由amara", "untertitelimauftrag", "untertiteldeszdf",
 )
+# Sound-effect captions Whisper writes instead of speech: "[Music]", "(박수)", "♪".
+_ANNOTATION = re.compile(r"[\[(（【][^\])）】]*[\])）】]|[♪♫♬]")
 
 
 def _is_known_hallucination(text: str) -> bool:
     normalized = _normalized(text)
     return any(phrase in normalized for phrase in _KNOWN_HALLUCINATIONS)
+
+
+def _annotation_mask(texts: Sequence[str]) -> list[bool]:
+    """Mark words that are sound-effect captions: inside brackets, or music notes only."""
+    marks: list[bool] = []
+    depth = 0
+    for text in texts:
+        stripped = text.strip()
+        opens = sum(stripped.count(char) for char in "[(（【")
+        closes = sum(stripped.count(char) for char in "])）】")
+        inside = depth > 0 or (opens > 0 and stripped[:1] in "[(（【")
+        notes_only = bool(stripped) and not _normalized(_ANNOTATION.sub("", stripped))
+        marks.append(inside or notes_only)
+        depth = max(0, depth + opens - closes)
+    return marks
 
 
 def _drop_unspoken_segments(words: list[_Word], response: Any) -> list[_Word]:
@@ -351,7 +370,9 @@ def _drop_unspoken_segments(words: list[_Word], response: Any) -> list[_Word]:
             _finite_number(no_speech) and _finite_number(logprob)
             and no_speech > _NO_SPEECH_PROB and logprob <= _NO_SPEECH_LOGPROB
         )
-        invented = isinstance(text, str) and _is_known_hallucination(text)
+        invented = isinstance(text, str) and (
+            _is_known_hallucination(text) or (text.strip() != "" and not _normalized(_ANNOTATION.sub("", text)))
+        )
         segments.append((float(start), float(end), bool(silent or invented)))
     kept = _drop_non_speech(words, segments)
     if len(kept) < len(words):
@@ -489,7 +510,7 @@ def _vocabulary_prompt(vocabulary: Sequence[str]) -> str:
 _ECHO_MIN_ENTRIES = 3
 _ECHO_MIN_TOKENS_FOR_TWO_ENTRIES = 4
 # A phrase of up to this many words said this many times in a row is a decoding loop.
-_LOOP_MAX_PHRASE_WORDS = 4
+_LOOP_MAX_PHRASE_WORDS = 8
 _LOOP_MIN_REPEATS = 3
 
 
@@ -554,9 +575,10 @@ def _loop_mask(tokens: list[str]) -> list[bool]:
 
 
 def _clean_hallucinations(texts: Sequence[str], vocabulary: Sequence[str]) -> list[bool]:
-    """Keep-mask dropping glossary-prompt echoes and decoding loops from a transcript."""
+    """Keep-mask dropping sound-effect captions, glossary-prompt echoes and decoding loops."""
     tokens = _speech_tokens(texts)
     echo = _prompt_echo_mask(tokens, vocabulary) if vocabulary else [False] * len(tokens)
+    echo = [dropped or annotation for dropped, annotation in zip(echo, _annotation_mask(texts), strict=True)]
     kept = [index for index in range(len(tokens)) if not echo[index]]
     loop = _loop_mask([tokens[index] for index in kept])
     keep = [False] * len(tokens)

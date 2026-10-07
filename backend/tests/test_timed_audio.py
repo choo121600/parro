@@ -1099,3 +1099,44 @@ async def test_real_thanks_and_missing_segments_are_kept(monkeypatch):
 def test_draft_text_drops_sentences_with_invented_phrases():
     assert openai_timed._clean_text("오늘 발표를 시작합니다. 자막 제공 배경음악", ()) == "오늘 발표를 시작합니다."
     assert openai_timed._clean_text("감사합니다", ()) == "감사합니다"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[Music] Hello everyone", "Hello everyone"),
+        ("(박수) 오늘 발표를 시작합니다", "오늘 발표를 시작합니다"),
+        ("Thank you (audience laughing) so much", "Thank you so much"),
+        ("♪ ♪", ""),
+        ("오늘 발표 ♪", "오늘 발표"),
+        ("ご視聴ありがとうございました", ""),
+        ("请不吝点赞 订阅 转发 打赏支持明镜与点点栏目", ""),
+        ("Untertitel im Auftrag des ZDF, 2017", ""),
+        ("Transcribed by ESO", ""),
+        ("version 2.0 (beta) is out", "version 2.0 is out"),
+    ],
+)
+def test_sound_captions_and_foreign_credits_are_dropped(text, expected):
+    assert openai_timed._clean_text(text, ()) == expected
+
+
+@pytest.mark.asyncio
+async def test_annotation_only_segment_is_not_speech(monkeypatch):
+    words = [
+        {"word": " Hello", "start": 0.0, "end": 0.3},
+        {"word": " Applause", "start": 0.5, "end": 0.9},
+    ]
+    interpreter, client = _interpreter(monkeypatch, words, _labels("en"))
+    client.audio.transcriptions.response = SimpleNamespace(
+        words=words, segments=[_text_segment(0.0, 0.4, " Hello"), _text_segment(0.5, 1.0, " [Applause]")],
+    )
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [span.text for span in spans] == ["Hello"]
+
+
+def test_a_sentence_repeated_three_times_keeps_one_copy():
+    sentence = "오늘 발표에 와 주셔서 정말 감사합니다"
+    assert openai_timed._clean_text(" ".join([sentence] * 3), ()) == sentence
+    assert openai_timed._clean_text(" ".join([sentence] * 2), ()) == " ".join([sentence] * 2)
