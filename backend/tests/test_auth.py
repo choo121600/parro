@@ -94,6 +94,34 @@ async def test_admin_session_expiry_and_password_hash_change(conn, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_extra_admins_log_in_with_their_own_password_and_session(conn, monkeypatch):
+    primary_hash = _password_hash("primary password")
+    monkeypatch.setenv("PARRO_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("PARRO_ADMIN_PASSWORD_HASH", primary_hash)
+    krug_hash = _password_hash("krug password")
+    monkeypatch.setenv("PARRO_EXTRA_ADMINS", f"airflowkrug:{krug_hash}; other:{_password_hash('other password')}")
+    service = SessionService(conn)
+
+    primary = await service.login("admin", "primary password")
+    krug = await service.login("airflowkrug", "krug password")
+    assert (await service.current(krug["raw_session"]))["role"] == "admin"
+    for username, password in [("airflowkrug", "primary password"), ("admin", "krug password"), ("nobody", "krug password")]:
+        with pytest.raises(InvalidCredentialsError):
+            await service.login(username, password)
+
+    # Removing one account ends only its sessions.
+    monkeypatch.setenv("PARRO_EXTRA_ADMINS", f"other:{_password_hash('other password')}")
+    assert await service.current(krug["raw_session"]) is None
+    assert await service.current(primary["raw_session"]) is not None
+    monkeypatch.setenv("PARRO_EXTRA_ADMINS", f"airflowkrug:{krug_hash}")
+    assert await service.current(krug["raw_session"]) is None  # revoked sessions stay revoked
+
+    monkeypatch.setenv("PARRO_EXTRA_ADMINS", "missing-separator")
+    with pytest.raises(SetupRequiredError):
+        await service.login("admin", "primary password")
+
+
+@pytest.mark.asyncio
 async def test_speaker_invite_scope_expiry_and_revocation(conn):
     service = SessionService(conn)
     event = await repo.create_event_with_rooms(conn, "Meetup", "en", "ko", ["North", "South"])

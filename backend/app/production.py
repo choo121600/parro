@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 from argon2 import PasswordHasher, Type, extract_parameters
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
+from app.auth import parse_extra_admins
+
 
 _PORT_FIELDS = {
     "PARRO_HTTP_PORT": "43080",
@@ -96,6 +98,22 @@ def _origin(value: str, scheme: str, domain: str) -> str | None:
         return None
     authority = domain if port in (None, 443) else input_authority
     return f"{scheme}://{authority}"
+
+
+def _strong_password_hash(password_hash: str) -> bool:
+    try:
+        parameters = extract_parameters(password_hash)
+    except (InvalidHashError, TypeError, ValueError):
+        return False
+    if parameters.type != Type.ID or parameters.memory_cost < 19456 or parameters.time_cost < 2:
+        return False
+    try:
+        PasswordHasher().verify(password_hash, "parro-production-configuration-check")
+    except VerifyMismatchError:
+        return True
+    except (InvalidHashError, VerificationError, TypeError, ValueError):
+        return False
+    return True
 
 
 def validate_environment(environ: Mapping[str, str]) -> ProductionConfig:
@@ -185,21 +203,20 @@ def validate_environment(environ: Mapping[str, str]) -> ProductionConfig:
     if username is not None and (not username.strip() or len(username) > 100):
         errors.append("PARRO_ADMIN_USERNAME")
     password_hash = values["PARRO_ADMIN_PASSWORD_HASH"]
-    if password_hash is not None:
-        try:
-            parameters = extract_parameters(password_hash)
-        except (InvalidHashError, TypeError, ValueError):
-            errors.append("PARRO_ADMIN_PASSWORD_HASH")
-        else:
-            if parameters.type != Type.ID or parameters.memory_cost < 19456 or parameters.time_cost < 2:
-                errors.append("PARRO_ADMIN_PASSWORD_HASH")
-            else:
-                try:
-                    PasswordHasher().verify(password_hash, "parro-production-configuration-check")
-                except VerifyMismatchError:
-                    pass
-                except (InvalidHashError, VerificationError, TypeError, ValueError):
-                    errors.append("PARRO_ADMIN_PASSWORD_HASH")
+    if password_hash is not None and not _strong_password_hash(password_hash):
+        errors.append("PARRO_ADMIN_PASSWORD_HASH")
+    try:
+        extra_admins = parse_extra_admins(environ.get("PARRO_EXTRA_ADMINS"))
+    except ValueError:
+        errors.append("PARRO_EXTRA_ADMINS")
+    else:
+        usernames = [username, *(name for name, _ in extra_admins)]
+        if (
+            any(not name.strip() or len(name) > 100 for name, _ in extra_admins)
+            or len(set(usernames)) != len(usernames)
+            or not all(_strong_password_hash(extra_hash) for _, extra_hash in extra_admins)
+        ):
+            errors.append("PARRO_EXTRA_ADMINS")
 
     openai_key = values["OPENAI_API_KEY"]
     if openai_key is not None and not openai_key.strip():

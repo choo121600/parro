@@ -43,6 +43,15 @@ def test_accepts_complete_production_configuration_without_network_access():
     assert "s" * 32 not in repr(config)
 
 
+def test_accepts_optional_extra_administrators():
+    environ = valid_environment()
+    environ["PARRO_EXTRA_ADMINS"] = (
+        f"airflowkrug:{_PASSWORD_HASHER.hash('one')};second:{_PASSWORD_HASHER.hash('two')}"
+    )
+
+    validate_environment(environ)
+
+
 def test_public_origins_accept_independent_external_ports():
     environ = valid_environment()
     environ["PARRO_PUBLIC_URL"] = "https://app.example.test:8443"
@@ -182,6 +191,10 @@ def test_rejects_non_public_ipv4_addresses(public_ip: str):
         ),
         ("PARRO_ADMIN_USERNAME", " "),
         ("OPENAI_API_KEY", ""),
+        ("PARRO_EXTRA_ADMINS", "no-separator"),
+        ("PARRO_EXTRA_ADMINS", "krug:not-a-hash"),
+        ("PARRO_EXTRA_ADMINS", "krug:" + PasswordHasher(time_cost=1, memory_cost=8, parallelism=1).hash("weak")),
+        ("PARRO_EXTRA_ADMINS", "operator:" + _PASSWORD_HASHER.hash("same username as the primary")),
     ],
 )
 def test_rejects_missing_or_unsafe_auth_and_provider_configuration(field: str, value: str):

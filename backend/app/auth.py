@@ -88,12 +88,35 @@ def _admin_fingerprint(username: str, password_hash: str) -> str:
     return hashlib.sha256(material).hexdigest()
 
 
-def _configured_admin() -> tuple[str, str]:
+def parse_extra_admins(value: str | None) -> list[tuple[str, str]]:
+    """``PARRO_EXTRA_ADMINS``: ``username:argon2-hash`` entries separated by ``;``.
+
+    Argon2 encoded hashes never contain ``:`` or ``;``, so the first ``:`` of an
+    entry ends its username. Raises ``ValueError`` on a malformed entry.
+    """
+    accounts: list[tuple[str, str]] = []
+    for entry in (value or "").split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        username, separator, password_hash = entry.partition(":")
+        if not separator or not username.strip() or not password_hash.strip():
+            raise ValueError("Malformed PARRO_EXTRA_ADMINS entry.")
+        accounts.append((username, password_hash))
+    return accounts
+
+
+def _configured_admins() -> list[tuple[str, str]]:
+    """Every administrator account; the primary one is required."""
     username = os.environ.get("PARRO_ADMIN_USERNAME")
     password_hash = os.environ.get("PARRO_ADMIN_PASSWORD_HASH")
     if not username or not username.strip() or not password_hash or not password_hash.strip():
         raise SetupRequiredError("Administrator authentication is not configured.")
-    return username, password_hash
+    try:
+        extra = parse_extra_admins(os.environ.get("PARRO_EXTRA_ADMINS"))
+    except ValueError as exc:
+        raise SetupRequiredError("Administrator authentication is not configured.") from exc
+    return [(username, password_hash), *extra]
 
 
 class SessionService:
@@ -152,9 +175,14 @@ class SessionService:
         }
 
     async def login(self, username: str, password: str) -> dict:
-        configured_username, password_hash = _configured_admin()
+        accounts = _configured_admins()
         if not isinstance(username, str) or not isinstance(password, str):
             raise InvalidCredentialsError("Invalid administrator credentials.")
+        # An unknown username still pays for one hash verification.
+        configured_username, password_hash = next(
+            (account for account in accounts if hmac.compare_digest(username.encode(), account[0].encode())),
+            accounts[0],
+        )
         try:
             verified = await asyncio.to_thread(self.password_hasher.verify, password_hash, password)
         except VerifyMismatchError as exc:
@@ -198,10 +226,12 @@ class SessionService:
 
         role = row["role"]
         if role == "admin":
-            username = os.environ.get("PARRO_ADMIN_USERNAME")
-            password_hash = os.environ.get("PARRO_ADMIN_PASSWORD_HASH")
-            fingerprint = _admin_fingerprint(username, password_hash) if username and password_hash else None
-            if fingerprint is None or not hmac.compare_digest(row["admin_fingerprint"] or "", fingerprint):
+            try:
+                fingerprints = [_admin_fingerprint(*account) for account in _configured_admins()]
+            except SetupRequiredError:
+                fingerprints = []
+            # A session lives only while its own account is still configured unchanged.
+            if not any(hmac.compare_digest(row["admin_fingerprint"] or "", fp) for fp in fingerprints):
                 await self.conn.execute(
                     "UPDATE access_sessions SET revoked_at=COALESCE(revoked_at, ?) WHERE id=?",
                     (_timestamp(now), row["id"]),

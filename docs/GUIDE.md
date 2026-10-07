@@ -52,6 +52,7 @@ uv run python -m app.admin
 
 - `app.admin`은 비밀번호(10자 이상)를 두 번 입력받고 `PARRO_ADMIN_PASSWORD_HASH='...'` 한 줄을 출력합니다.
 - `.env`에 `PARRO_ADMIN_USERNAME`을 정하고, 출력된 줄을 **작은따옴표 그대로** 붙여 넣습니다(Argon2 해시의 `$`를 Compose가 해석하지 않도록).
+- 관리자를 더 두려면 `uv run python -m app.admin --extra-username <아이디>`로 `PARRO_EXTRA_ADMINS='아이디:해시'` 한 줄을 만들어 붙여 넣습니다. 여러 명이면 따옴표 안에서 `;`로 잇습니다(`'a:해시;b:해시'`). 계정마다 세션이 따로이며, 그 계정의 줄을 지우거나 비밀번호를 바꾸면 그 계정의 세션만 끊깁니다.
 - 기본 비밀번호, 회원가입, "첫 방문자 관리자"는 없습니다. 값이 없으면 서비스는 관리자 설정 필요 안내와 함께 닫힌 상태로 뜹니다.
 
 ### 2.2 Docker Compose 실행
