@@ -90,6 +90,17 @@ test("three-room event survives refresh, questions stay isolated, invites revoke
   await roomPicker.getByRole("button", { name: /Workshop/ }).click();
   await expect(speaker.getByRole("heading", { name: "Workshop", exact: true })).toBeVisible();
   await expect(speaker.locator(".question-card")).toContainText("[E2E] Workshop");
+  // A second tab shares the session cookie; once it moves, the stale tab resyncs instead of failing.
+  const secondTab = await speakerContext.newPage();
+  await secondTab.goto("/speaker/");
+  await secondTab.getByLabel("발표 방 선택").getByRole("button", { name: /Talk 1/ }).click();
+  await expect(secondTab.getByRole("heading", { name: "Talk 1", exact: true })).toBeVisible();
+  await roomPicker.getByRole("button", { name: /Talk 2/ }).click();
+  await expect(speaker.getByRole("alert")).toContainText("다른 탭에서");
+  await expect(speaker.getByRole("heading", { name: "Talk 1", exact: true })).toBeVisible();
+  await secondTab.close();
+  await roomPicker.getByRole("button", { name: /Workshop/ }).click();
+  await expect(speaker.getByRole("heading", { name: "Workshop", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "질문 숨기기", exact: true }).click();
   await expect(page.locator(".question-card")).toHaveCount(0);
   await expect(speaker.locator(".question-card")).toHaveCount(0);

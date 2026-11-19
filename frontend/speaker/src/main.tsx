@@ -121,6 +121,21 @@ function App() {
         setSession(null);
         setRoomContext(null);
         setSessionError(errorText(error));
+      } else if (error instanceof ApiError && error.status === 403) {
+        // Another tab of this browser moved or replaced the shared speaker session.
+        const current = await api.me("speaker").catch(() => null);
+        if (current?.authenticated) {
+          if (current.room_id !== roomId) {
+            setRoomContext(null);
+            setQuestions([]);
+          }
+          setSession(current);
+          setSwitchError(t("다른 탭에서 발표자 세션이 바뀌어 현재 방을 다시 불러왔습니다. 다시 선택해 주세요.", "The speaker session changed in another tab; the current room was reloaded. Choose again."));
+        } else {
+          setSession(null);
+          setRoomContext(null);
+          setSessionError(errorText(error));
+        }
       } else {
         setSwitchError(errorText(error));
       }
