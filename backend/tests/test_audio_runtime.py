@@ -959,6 +959,26 @@ def test_utterance_segmentation_waits_for_enough_speech_or_a_long_pause():
     assert utterance_ends(0, enough, MAX_CHUNK_SAMPLES)  # The chunk bound always cuts.
 
 
+def test_draft_text_decides_how_long_a_pause_ends_an_utterance():
+    from app.rooms.runtime import (
+        DRAFT_WAIT_SILENCE_SAMPLES, LONG_SILENCE_SAMPLES, MIN_UTTERANCE_SPEECH_SAMPLES,
+        SENTENCE_END_SILENCE_SAMPLES, SILENCE_SAMPLES, utterance_ends,
+    )
+
+    enough, buffered = MIN_UTTERANCE_SPEECH_SAMPLES, MIN_UTTERANCE_SPEECH_SAMPLES * 2
+    finished, unfinished, stale = (lambda: True), (lambda: False), (lambda: None)
+    # A finished sentence ends after a short pause...
+    assert not utterance_ends(SENTENCE_END_SILENCE_SAMPLES - 1, enough, buffered, finished)
+    assert utterance_ends(SENTENCE_END_SILENCE_SAMPLES, enough, buffered, finished)
+    assert not utterance_ends(SENTENCE_END_SILENCE_SAMPLES, enough - 1, buffered, finished)
+    # ...a breath mid-sentence waits for the long pause...
+    assert not utterance_ends(LONG_SILENCE_SAMPLES - 1, enough, buffered, unfinished)
+    assert utterance_ends(LONG_SILENCE_SAMPLES, enough, buffered, unfinished)
+    # ...and a draft that has not caught up is waited for, within a bound.
+    assert not utterance_ends(SILENCE_SAMPLES, enough, buffered, stale)
+    assert utterance_ends(DRAFT_WAIT_SILENCE_SAMPLES, enough, buffered, stale)
+
+
 async def feed_pattern(runtime, source, pattern):
     """Feed (voiced, seconds) runs as 20 ms frames."""
     index = source.expected_sequence
@@ -993,6 +1013,35 @@ async def test_short_fragments_separated_by_breaths_form_one_utterance(monkeypat
         await feed_pattern(runtime, source, [(True, 2.0), (False, 0.8)])
         await asyncio.wait_for(source.queue.join(), 2)
         assert len(lengths) == 2 and lengths[1] == pytest.approx(2.0 + 0.75, abs=0.3)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_reaching_the_chunk_bound_splits_at_its_latest_breath(monkeypatch):
+    runtime, source, provider, _ = await open_runtime(monkeypatch)
+    source.opened_at -= 30
+    lengths = []
+
+    async def transcribe(pcm, rate):
+        lengths.append(len(pcm) // 2 / 24000)
+        return [TimedSpan(0, len(pcm) // 2, "en", "sentence")]
+
+    provider.transcribe = transcribe
+    try:
+        # Continuous speech with a 0.3 s breath at 7 s and a 0.1 s gap (too short to
+        # be a breath) at 10 s: the 12 s bound cuts mid-breath, not mid-word.
+        await feed_pattern(runtime, source, [(True, 7.0), (False, 0.3), (True, 3.0), (False, 0.1), (True, 3.0)])
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert len(lengths) == 1 and lengths[0] == pytest.approx(7.15, abs=0.03)
+        # The rest of the sentence ends at the next long pause.
+        await feed_pattern(runtime, source, [(False, 2.0)])
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert len(lengths) == 2 and lengths[1] == pytest.approx(0.15 + 3.0 + 0.1 + 3.0 + 1.5, abs=0.03)
+        # A breath only in the first half is too early: the bound cuts exactly at 12 s.
+        await feed_pattern(runtime, source, [(True, 2.0), (False, 0.3), (True, 10.0)])
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert len(lengths) == 3 and lengths[2] == pytest.approx(12.0, abs=0.03)
     finally:
         await runtime.close()
 

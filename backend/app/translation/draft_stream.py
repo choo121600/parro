@@ -23,6 +23,8 @@ from app.translation.timed import SAMPLE_RATE, SAMPLE_WIDTH_BYTES
 
 log = logging.getLogger(__name__)
 # Requests quieter than this are skipped: silence invites hallucinated text.
+# The runtime raises the bar with each push to its noise-adapted voicing level,
+# so a noisy room's hum is not drafted either.
 DRAFT_MIN_RMS = 180.0
 
 
@@ -52,6 +54,7 @@ class CumulativeDraftStream:
         self._utterance = 0
         self._audio = bytearray()
         self._unsent = 0
+        self._flush = False
         self._ready = asyncio.Event()
         self._closed = False
 
@@ -65,16 +68,27 @@ class CumulativeDraftStream:
         self._utterance += 1
         self._audio.clear()
         self._unsent = 0
+        self._flush = False
+
+    async def flush(self) -> None:
+        # The speaker paused: the audio up to the pause is transcribed without
+        # waiting for a full step, so the endpointer sees how the sentence ends.
+        if self._unsent:
+            self._flush = True
+            self._ready.set()
 
     async def updates(self) -> AsyncIterator[DraftUpdate]:
         while not self._closed:
             await self._ready.wait()
             self._ready.clear()
-            if self._unsent < self._step_bytes:
+            flush, self._flush = self._flush, False
+            if not self._unsent or (self._unsent < self._step_bytes and not flush):
                 continue
             fresh = bytes(self._audio[-self._unsent:])
             self._unsent = 0
-            if _rms(fresh) < DRAFT_MIN_RMS:
+            # A flush follows speech by definition (the runtime only flushes a
+            # voiced utterance); its fresh audio is mostly the pause itself.
+            if not flush and _rms(fresh) < DRAFT_MIN_RMS:
                 continue  # Nothing new was said; silence invites hallucinated text.
             utterance, pcm = self._utterance, bytes(self._audio)
             try:
@@ -82,10 +96,10 @@ class CumulativeDraftStream:
             except Exception as error:  # One slow or failed request must not end drafts.
                 log.info("Draft transcription skipped (%s)", type(error).__name__)
                 text = ""
-            if self._unsent >= self._step_bytes:
+            if self._unsent >= self._step_bytes or self._flush:
                 self._ready.set()
             if utterance == self._utterance and text:
-                yield DraftUpdate(utterance, text)
+                yield DraftUpdate(utterance, text, len(pcm) // SAMPLE_WIDTH_BYTES)
 
     async def close(self) -> None:
         self._closed = True

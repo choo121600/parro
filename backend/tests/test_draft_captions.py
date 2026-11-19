@@ -21,6 +21,7 @@ class FakeDraftStream:
         self.frames = 0
         self.updates_queue: asyncio.Queue = asyncio.Queue()
         self.commits = 0
+        self.flushes = 0
         self.closed = False
 
     async def push(self, pcm):
@@ -31,6 +32,9 @@ class FakeDraftStream:
         self.commits += 1
         self.utterance += 1
         self.frames = 0
+
+    async def flush(self):
+        self.flushes += 1
 
     async def updates(self):
         while True:
@@ -244,15 +248,15 @@ async def test_cumulative_stream_retranscribes_the_whole_utterance_and_replaces_
     updates = stream.updates()
     try:
         await stream.push(tone(0.5))
-        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t1")
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t1", 12000)
         await stream.push(tone(0.25))
         await stream.push(tone(0.25))
         # The draft is replaced by a transcript of the utterance from its first word.
-        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t2")
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t2", 24000)
         assert requests == [12000, 24000]
         await stream.commit()
         await stream.push(tone(0.5))
-        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(1, "t3")
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(1, "t3", 12000)
         assert requests[-1] == 12000  # The next utterance starts from its own audio only.
     finally:
         await stream.close()
@@ -278,8 +282,8 @@ async def test_cumulative_stream_runs_one_request_and_covers_new_audio_with_the_
         await asyncio.wait_for(started.wait(), 1)
         await stream.push(tone(2))  # Arrives while the first request runs.
         release.set()
-        assert await asyncio.wait_for(first, 1) == DraftUpdate(0, "t1")
-        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t2")
+        assert await asyncio.wait_for(first, 1) == DraftUpdate(0, "t1", 12000)
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t2", 60000)
         assert requests == [12000, 60000]  # No backlog: one request covered all new audio.
     finally:
         await stream.close()
@@ -316,9 +320,134 @@ async def test_cumulative_stream_skips_silence_failures_and_committed_utterances
         await settle()
         assert not pending.done()  # A late transcript of a committed utterance is dropped.
         await stream.push(tone(0.5))
-        assert await asyncio.wait_for(pending, 1) == DraftUpdate(1, "t3")
+        assert await asyncio.wait_for(pending, 1) == DraftUpdate(1, "t3", 12000)
     finally:
         await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_cumulative_stream_flush_transcribes_the_speech_before_a_pause_at_once():
+    requests = []
+
+    async def transcribe(pcm):
+        requests.append(len(pcm) // 2)
+        return f"t{len(requests)}"
+
+    stream = CumulativeDraftStream(transcribe)
+    updates = stream.updates()
+    pending = asyncio.ensure_future(anext(updates))
+    try:
+        await stream.push(tone(0.3))
+        await stream.push(tone(0.1, amplitude=0))  # Less than a step: no request yet.
+        await settle()
+        assert not pending.done()
+        await stream.flush()  # The speaker paused: transcribe now, the pause included.
+        assert await asyncio.wait_for(pending, 1) == DraftUpdate(0, "t1", 9600)
+        await stream.flush()  # Nothing new since: no request.
+        await settle()
+        assert requests == [9600]
+    finally:
+        await stream.close()
+
+
+class PauseDraftStream(FakeDraftStream):
+    """Answers a flush with a transcript of everything pushed so far."""
+
+    def __init__(self, text):
+        super().__init__()
+        self.text = text
+        self.samples = 0
+
+    async def push(self, pcm):
+        self.samples += len(pcm) // 2
+
+    async def commit(self):
+        await super().commit()
+        self.samples = 0
+
+    async def flush(self):
+        await super().flush()
+        await self.updates_queue.put(DraftUpdate(self.utterance, self.text, self.samples))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, pause", [
+    ("오늘 이야기는 여기까지입니다.", 0.4),  # A finished sentence ends quickly.
+    ("배포 파이프라인을 운영하면서", 1.5),  # A breath mid-sentence does not cut it.
+])
+async def test_runtime_pause_length_follows_the_draft(monkeypatch, text, pause):
+    from tests.test_audio_runtime import feed_pattern
+
+    provider = DraftProvider()
+    provider.stream = PauseDraftStream(text)
+    runtime, source, provider, _ = await draft_runtime(monkeypatch, provider)
+    lengths = []
+
+    async def transcribe(pcm, rate):
+        from app.translation.timed import TimedSpan
+
+        lengths.append(len(pcm) // 2 / 24000)
+        return [TimedSpan(0, len(pcm) // 2, "ko", "문장")]
+
+    provider.transcribe = transcribe
+    try:
+        for frames in range(round(2.0 * 50)):
+            await feed_pattern(runtime, source, [(True, 0.02)])
+        for _ in range(round(2.0 * 50)):
+            await feed_pattern(runtime, source, [(False, 0.02)])
+            await settle()  # Let the draft answer the flush, as it would in real time.
+        await asyncio.wait_for(source.queue.join(), 2)
+        assert provider.stream.flushes == 1
+        assert lengths == [pytest.approx(2.0 + pause, abs=0.05)]
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("text, finished", [
+    ("오늘 발표는 여기까지입니다.", True), ("질문 있으신가요?", True), ("그렇죠", True),
+    ("그래서 저희는.", False), ("배포 파이프라인을 운영하면서,", False), ("했는데", False),
+    ("We shipped it last week.", True), ("Does that make sense?", True),
+    ("So we decided to.", False), ("and then the", False), ("Airflow DAG 에서 돌리고 있어요.", True),
+    ("", False), ("...", False),
+])
+def test_sentence_end_reads_the_draft_ending(text, finished):
+    from app.rooms.drafts import ends_sentence
+
+    assert ends_sentence(text) is finished
+
+
+@pytest.mark.asyncio
+async def test_captioner_reports_a_sentence_end_only_once_the_draft_covers_the_pause():
+    stream = FakeDraftStream()
+
+    async def translate(text, language, context=()):
+        return text
+
+    async def publish(language, message):
+        pass
+
+    captioner = DraftCaptioner(stream, translate, publish, interval=0)
+    try:
+        captioner.push(tone(1.0))
+        captioner.push(tone(0.3, amplitude=0))
+        await settle()
+        await stream.updates_queue.put(DraftUpdate(0, "감사합니다.", 12000))
+        await settle()
+        pause = int(24000 * 0.3)
+        assert captioner.sentence_end(pause) is None  # The draft stops before the speech did.
+        await stream.updates_queue.put(DraftUpdate(0, "감사합니다.", 24000))
+        await settle()
+        assert captioner.sentence_end(pause) is True
+        await stream.updates_queue.put(DraftUpdate(0, "감사하고", 24000))
+        await settle()
+        assert captioner.sentence_end(pause) is False
+        captioner.flush()
+        await settle()
+        assert stream.flushes == 1
+        captioner.commit()  # A new utterance has no draft yet.
+        assert captioner.sentence_end(0) is None
+    finally:
+        await captioner.close()
 
 
 @pytest.mark.asyncio

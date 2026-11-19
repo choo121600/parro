@@ -78,6 +78,9 @@ class WindowedDraftStream:
         self._utterance += 1
         self._windows = [window for window in self._windows if window[0] >= self._utterance]
 
+    async def flush(self) -> None:
+        pass  # Windows are fixed: a pause does not start a request.
+
     async def updates(self) -> AsyncIterator[DraftUpdate]:
         while not self._closed:
             await self._ready.wait()

@@ -12,7 +12,7 @@ Language = Literal["en", "ko", "unknown"]
 SUPPORTED_LANGUAGES = ("en", "ko")
 SAMPLE_RATE = 24_000
 SAMPLE_WIDTH_BYTES = 2
-MAX_INPUT_SECONDS = 8
+MAX_INPUT_SECONDS = 12
 MAX_TTS_SECONDS = 30
 TRANSLATION_TIMEOUT_SECONDS = 20
 # Preceding utterances given to caption translation as context.

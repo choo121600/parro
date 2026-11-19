@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass
 from typing import AsyncIterator, Awaitable, Callable, Protocol
@@ -29,16 +30,46 @@ DRAFT_TRANSLATE_TIMEOUT_SECONDS = 4.0
 DRAFT_AUDIO_BACKLOG_FRAMES = 64
 
 
+# Korean sentence-final endings (declarative, polite, question). Transcription
+# models punctuate the end of any clip, so a full stop alone proves nothing.
+_KOREAN_FINAL = re.compile(r"(다|요|죠|까)$")
+_HANGUL = re.compile(r"[\uac00-\ud7a3]")
+# English words a sentence does not end on; a trailing full stop after one is
+# the model punctuating a clip cut at a breath.
+_ENGLISH_CONTINUATIONS = frozenset((
+    "a an the and or but so because if when while that which who to of in on at for with from by as "
+    "than then like about into over after before is are was were be been am i we you they he she it "
+    "my our your their this these those um uh"
+).split())
+
+
+def ends_sentence(text: str) -> bool:
+    """Whether a draft transcript reads as a finished sentence."""
+    stripped = text.strip()
+    if not stripped or stripped[-1] in ",;:-…" or stripped.endswith("..."):
+        return False
+    word = stripped.split()[-1].strip("\"'”’)」』.!?。？！")
+    if not word:
+        return False
+    if _HANGUL.search(word):
+        return bool(_KOREAN_FINAL.search(word))
+    return stripped[-1] in ".!?。？！" and word.lower() not in _ENGLISH_CONTINUATIONS
+
+
 @dataclass(frozen=True, slots=True)
 class DraftUpdate:
     utterance: int
     text: str  # Cumulative transcript of the open utterance so far.
+    samples: int = 0  # Utterance audio the transcript covers, from its first pushed sample.
 
 
 class DraftStream(Protocol):
     async def push(self, pcm: bytes) -> None: ...
 
     async def commit(self) -> None: ...
+
+    async def flush(self) -> None:
+        """Transcribe the open utterance's untranscribed audio now (the speaker paused)."""
 
     def updates(self) -> AsyncIterator[DraftUpdate]: ...
 
@@ -47,6 +78,8 @@ class DraftStream(Protocol):
 
 Translate = Callable[[str, str], Awaitable[str]]
 Publish = Callable[[str, dict], Awaitable[None]]
+_COMMIT = object()
+_FLUSH = object()
 
 
 class DraftCaptioner:
@@ -56,8 +89,11 @@ class DraftCaptioner:
         self._translate = translate
         self._publish = publish
         self._interval = interval
-        self._inbox: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._inbox: asyncio.Queue[bytes | object] = asyncio.Queue()
         self._audio_pending = 0
+        # Open utterance (commits issued) and its audio handed to the stream.
+        self._open = 0
+        self._open_samples = 0
         self._finalized = -1
         self._latest: DraftUpdate | None = None
         self._translated: dict[int, dict[str, str]] = {}
@@ -73,12 +109,32 @@ class DraftCaptioner:
     def push(self, pcm: bytes) -> None:
         if self.enabled and pcm and self._audio_pending < DRAFT_AUDIO_BACKLOG_FRAMES:
             self._audio_pending += 1
+            self._open_samples += len(pcm) // 2
             self._inbox.put_nowait(pcm)
 
     def commit(self) -> None:
         # Commits are never dropped: they keep utterance numbering aligned.
         if self.enabled:
-            self._inbox.put_nowait(None)
+            self._inbox.put_nowait(_COMMIT)
+        self._open += 1
+        self._open_samples = 0
+
+    def flush(self) -> None:
+        """The speaker paused: transcribe the open utterance up to the pause now."""
+        if self.enabled:
+            self._inbox.put_nowait(_FLUSH)
+
+    def sentence_end(self, silence_samples: int) -> bool | None:
+        """Whether the open utterance's draft ends a sentence at the current pause.
+
+        None when drafts are off or the newest draft does not yet cover the
+        speech before the trailing ``silence_samples`` of silence.
+        """
+        latest = self._latest
+        if (not self.enabled or latest is None or latest.utterance != self._open
+                or latest.samples < self._open_samples - silence_samples):
+            return None
+        return ends_sentence(latest.text)
 
     def finalize(self, utterance: int) -> None:
         """The confirmed pipeline has settled this utterance; never draft it again."""
@@ -109,8 +165,10 @@ class DraftCaptioner:
     async def _pump(self) -> None:
         while True:
             item = await self._inbox.get()
-            if item is None:
+            if item is _COMMIT:
                 await self._stream.commit()
+            elif item is _FLUSH:
+                await self._stream.flush()
             else:
                 self._audio_pending -= 1
                 await self._stream.push(item)
