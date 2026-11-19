@@ -18,6 +18,13 @@ malformed or out-of-region output) degrades to the primary words with a logged
 error code; only a primary failure fails the chunk. Recovery only runs within
 the runtime's 30 s per-chunk cap minus a labeling reserve.
 
+Single-language chunks take their caption text from gpt-4o-transcribe,
+requested concurrently with whisper (far fewer Korean errors). whisper still
+decides whether the chunk holds speech and where its spans fall. Code-switched
+chunks keep whisper's text: gpt-4o-transcribe translates or drops the
+minority-language phrases of mixed speech. Any failure, or an accurate text in
+the wrong script for the span language, keeps whisper's text.
+
 Known limitation: a primary word in the middle of the chunk that whisper
 stretches over dropped speech is not bounded, so that speech is not recovered.
 """
@@ -32,7 +39,7 @@ import math
 import re
 import wave
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -56,7 +63,11 @@ from app.translation.timed import (
 )
 
 _STT_MODEL = "whisper-1"
-# Draft captions of the open utterance (best effort; confirmed text stays whisper-1).
+# Confirmed caption text of single-language chunks. whisper-1 stays the timing,
+# language and speech gate; this model's transcript replaces whisper's words
+# (far fewer Korean errors).
+_TEXT_STT_MODEL = "gpt-4o-transcribe"
+# Draft captions of the open utterance (best effort; lowest measured draft latency).
 _DRAFT_STT_MODEL = "gpt-4o-mini-transcribe"
 _DRAFT_STT_TIMEOUT_SECONDS = 5.0
 _LABEL_MODEL = "gpt-4o-mini"
@@ -164,9 +175,12 @@ def _read_native_words(
         text = _field(raw_word, "word")
         raw_start = _field(raw_word, "start")
         raw_end = _field(raw_word, "end")
+        if isinstance(text, str) and not text.strip():
+            # Whisper emits symbols it cannot spell ("30%" -> "30", "") as blank
+            # words; they carry no caption text, so they must not void the utterance.
+            continue
         if (
             not isinstance(text, str)
-            or not text.strip()
             or not isinstance(raw_start, (int, float))
             or isinstance(raw_start, bool)
             or not isinstance(raw_end, (int, float))
@@ -398,6 +412,14 @@ def _drop_non_speech(words: list[_Word], segments: list[tuple[float, float, bool
 
 def _normalized(text: str) -> str:
     return "".join(character for character in text.casefold() if character.isalnum())
+
+
+def _script_matches(language: Language, text: str) -> bool:
+    """Whether ``text`` is written in ``language``, not translated into the other."""
+    hangul = any("\uac00" <= character <= "\ud7a3" for character in text)
+    if language == "ko":
+        return hangul
+    return language == "en" and not hangul and any(character.isascii() and character.isalpha() for character in text)
 
 
 def _drop_adjacent_duplicates(
@@ -654,6 +676,16 @@ def _transcript_fits_speech(words: Sequence[_Word], levels: Sequence[float], spe
     return False
 
 
+# The accurate transcript may fix whisper's words but not add many: text far
+# longer than whisper's was invented over noise or background speech.
+_MAX_TEXT_GROWTH = 1.5
+_TEXT_GROWTH_SLACK = 6
+
+
+def _letters(text: str) -> int:
+    return sum(1 for char in text if char.isalnum())
+
+
 class OpenAITimedInterpreter:
     """Whisper timed STT plus contextual language labels and text/PCM output."""
 
@@ -675,23 +707,79 @@ class OpenAITimedInterpreter:
         if pcm_samples > _MAX_INPUT_SAMPLES:
             raise TimedAudioError("input_too_long")
 
-        duration = pcm_samples / sample_rate
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _TRANSCRIBE_DEADLINE_SECONDS
         prompt = _vocabulary_prompt(vocabulary)
+        accurate = asyncio.create_task(self._transcribe_text(pcm, prompt, vocabulary))
+        try:
+            spans, trimmed = await self._transcribe_timed(pcm, vocabulary, prompt, deadline)
+        except BaseException:
+            accurate.cancel()
+            await asyncio.gather(accurate, return_exceptions=True)
+            raise
+        # No speech or code-switched; or whisper dropped noise, silence or an
+        # invented phrase that the text model, without those scores, would
+        # bring back: whisper's text stands.
+        if len(spans) != 1 or trimmed:
+            accurate.cancel()
+            await asyncio.gather(accurate, return_exceptions=True)
+            return spans
+        try:
+            text = await asyncio.wait_for(accurate, timeout=max(deadline - loop.time() - 1.0, 0.1))
+        except TimeoutError:
+            log.warning("Accurate transcript unavailable, keeping whisper text: text_transcription_timeout")
+            return spans
+        except Exception as error:
+            log.warning("Accurate transcript unavailable, keeping whisper text: %s", type(error).__name__)
+            return spans
+        if not _normalized(text):
+            log.warning("Accurate transcript unavailable, keeping whisper text: empty")
+            return spans
+        if not _script_matches(spans[0].language, text):
+            log.warning("Accurate transcript unavailable, keeping whisper text: script_mismatch")
+            return spans
+        if _letters(text) > _MAX_TEXT_GROWTH * _letters(spans[0].text) + _TEXT_GROWTH_SLACK:
+            # Far more text than whisper heard: words invented over noise.
+            log.warning("Accurate transcript unavailable, keeping whisper text: longer_than_speech")
+            return spans
+        return [replace(spans[0], text=text)]
+
+    async def _transcribe_text(self, pcm: bytes, prompt: str, vocabulary: Sequence[str]) -> str:
+        """The confirmed caption text of the whole chunk, cleaned like whisper's words."""
+        response = await self._client.audio.transcriptions.create(
+            model=_TEXT_STT_MODEL,
+            file=("audio.wav", _pcm_to_wav(pcm, SAMPLE_RATE), "audio/wav"),
+            response_format="text",
+            **({"prompt": prompt} if prompt else {}),
+        )
+        text = response if isinstance(response, str) else _field(response, "text")
+        return _clean_text(text, vocabulary) if isinstance(text, str) else ""
+
+    async def _transcribe_timed(
+        self, pcm: bytes, vocabulary: Sequence[str], prompt: str, deadline: float,
+    ) -> tuple[list[TimedSpan], bool]:
+        """Whisper word timings, gap recovery and language labels as spans.
+
+        The flag says whether any heard word was dropped as silence, noise or
+        an invented phrase.
+        """
+        pcm_samples = len(pcm) // SAMPLE_WIDTH_BYTES
+        duration = pcm_samples / SAMPLE_RATE
+        loop = asyncio.get_running_loop()
         response = await self._request_transcription(
             pcm, granularities=["word", "segment"], timeout=_TRANSCRIPTION_TIMEOUT_SECONDS, prompt=prompt,
         )
         # Breath or noise committed as an utterance yields no words: no caption.
-        words = _read_native_words(response, duration, allow_empty=True, repair=True)
-        words = _clean_words(_drop_unspoken_segments(words, response), vocabulary)
+        heard = _read_native_words(response, duration, allow_empty=True, repair=True)
+        words = _clean_words(_drop_unspoken_segments(heard, response), vocabulary)
+        trimmed = len(words) < len(heard)
         if not words:
-            return []
+            return [], trimmed
         levels = _frame_rms(pcm)
         peak = max(levels)
         speech_rms = max(_SPEECH_RMS_FLOOR, peak * _SPEECH_PEAK_RATIO)
         if not _transcript_fits_speech(words, levels, speech_rms):
-            return []
+            return [], True
         silence_rms = max(_SILENCE_RMS_FLOOR, peak * _SILENCE_PEAK_RATIO)
         words = _bound_stretched_edges(words, _pause_runs(levels, silence_rms))
         regions = _uncovered_speech_regions(words, levels, speech_rms, duration)
@@ -706,7 +794,9 @@ class OpenAITimedInterpreter:
                     pcm, words, regions, min(_TRANSCRIPTION_TIMEOUT_SECONDS, budget), prompt,
                 )
                 # Short gap clips are where Whisper most often repeats its prompt.
-                recovered = _clean_words(recovered, vocabulary)
+                cleaned = _clean_words(recovered, vocabulary)
+                trimmed = trimmed or len(cleaned) < len(recovered)
+                recovered = cleaned
         tagged = sorted(
             [*((word, False) for word in words), *((word, True) for word in recovered)],
             key=lambda item: (item[0].start, item[0].end),
@@ -724,7 +814,7 @@ class OpenAITimedInterpreter:
             raise TimedAudioError("language_labeling_failed") from None
         labels = _resolve_unknown_primary(labels, [from_recovery for _, from_recovery in tagged])
         if not any(label in SUPPORTED_LANGUAGES for label in labels):
-            return []  # Nothing routable (e.g. a lone filler or noise word): no caption.
+            return [], trimmed  # Nothing routable (e.g. a lone filler or noise word): no caption.
         if recovered:
             # Recovered words are optional: one the span pipeline cannot route
             # (an unknown language) is dropped, and spans that still fail to
@@ -739,7 +829,7 @@ class OpenAITimedInterpreter:
             try:
                 return _spans_from_words(
                     [word for word, _ in kept], [label for _, label in kept], pcm_samples,
-                )
+                ), trimmed
             except TimedAudioError as error:
                 log.warning("Code-switch recovery degraded to primary words: %s", error.code)
                 note_recovery_degraded()
@@ -749,7 +839,7 @@ class OpenAITimedInterpreter:
             ]
             words = [word for word, _ in primary]
             labels = [label for _, label in primary]
-        return _spans_from_words(words, labels, pcm_samples)
+        return _spans_from_words(words, labels, pcm_samples), trimmed
 
     async def _request_transcription(
         self, pcm: bytes, *, granularities: list[str], timeout: float, prompt: str = "",

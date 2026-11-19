@@ -130,7 +130,7 @@ class Plan:
                 "fixture": fixture.name, "sha256": fixture.audio.sha256, "seconds": round(fixture.seconds, 3),
                 "file_bytes": fixture.audio.file_bytes, "predicted_utterance_chunks": chunks,
                 "expected_languages": languages,
-                "expected_provider_calls": None if languages is None else chunks * (2 + 2 * len(languages)),
+                "expected_provider_calls": None if languages is None else chunks * (3 + 2 * len(languages)),
                 "max_recovery_stt_calls": chunks * MAX_RECOVERY_STT_CALLS_PER_CHUNK,
             })
         known = [room["expected_provider_calls"] for room in rooms]
@@ -143,7 +143,8 @@ class Plan:
             "rtc_receivers": self.rtc_enabled, "timeout_seconds": self.timeout_seconds,
             "report_path": str(self.report_path), "rooms": rooms,
             "provider_calls": {
-                "per_chunk_formula": ("1 whisper-1 STT + up to 3 gap-recovery whisper-1 STT + 1 gpt-4o-mini labeling"
+                "per_chunk_formula": ("1 whisper-1 STT + 1 gpt-4o-transcribe STT + up to 3 gap-recovery whisper-1 STT"
+                                      " + 1 gpt-4o-mini labeling"
                                       " + per language span (1 translation + 1 TTS)"),
                 "expected_total_without_retries": minimum,
                 "max_total_without_retries": maximum,

@@ -41,12 +41,34 @@ class _Provider:
         return self.audio
 
 
-class _FakeTranscriptions:
+class _TextModel:
+    """Routes gpt-4o-transcribe requests away from the whisper fakes."""
+
+    text: object = ""
+
+    def _text_calls(self) -> list[dict]:
+        if not hasattr(self, "text_calls"):
+            self.text_calls = []
+        return self.text_calls
+
+    async def _answer_text(self, kwargs):
+        self._text_calls().append(kwargs)
+        answer = self.text
+        if callable(answer):
+            return await answer()
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+class _FakeTranscriptions(_TextModel):
     def __init__(self, response) -> None:
         self.response = response
         self.calls: list[dict] = []
 
     async def create(self, **kwargs):
+        if kwargs["model"] == "gpt-4o-transcribe":
+            return await self._answer_text(kwargs)
         self.calls.append(kwargs)
         return self.response
 
@@ -168,6 +190,22 @@ async def test_transcribe_rejects_unusable_native_timestamps(monkeypatch, words)
 
 
 @pytest.mark.asyncio
+async def test_blank_symbol_words_do_not_void_the_utterance(monkeypatch):
+    # Real whisper-1 output for "약 30% 줄일": the percent sign becomes a blank word.
+    words = [
+        {"word": "약", "start": 0.0, "end": 0.3},
+        {"word": "30", "start": 0.3, "end": 0.6},
+        {"word": "", "start": 0.6, "end": 0.8},
+        {"word": "줄일", "start": 0.8, "end": 1.0},
+    ]
+    interpreter, _ = _interpreter(monkeypatch, words, _labels("ko", "ko", "ko"))
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [(span.language, span.text) for span in spans] == [("ko", "약 30 줄일")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("words", "expected"),
     [
@@ -254,7 +292,7 @@ def _words(*items: tuple[str, float, float]) -> list[dict]:
     return [{"word": text, "start": start, "end": end} for text, start, end in items]
 
 
-class _ScriptedTranscriptions:
+class _ScriptedTranscriptions(_TextModel):
     """Answers each request by the sample count of the WAV it receives."""
 
     def __init__(self, script: dict[int, object]) -> None:
@@ -263,6 +301,8 @@ class _ScriptedTranscriptions:
         self.granularities: list[list[str]] = []
 
     async def create(self, **kwargs):
+        if kwargs["model"] == "gpt-4o-transcribe":
+            return await self._answer_text(kwargs)
         _, wav_payload, _ = kwargs["file"]
         with wave.open(BytesIO(wav_payload), "rb") as source:
             pcm = source.readframes(source.getnframes())
@@ -516,11 +556,12 @@ async def test_recovery_request_timeout_is_bounded_by_the_chunk_deadline(monkeyp
 
     await interpreter.transcribe(pcm)
 
-    primary, *recovery, labeling = timeouts
+    primary, *recovery, labeling, accurate_text = timeouts
     assert primary == 30
     assert len(recovery) == 2
     assert all(4.0 < timeout <= 13.0 - 8.0 for timeout in recovery)
     assert labeling == 20
+    assert 0 < accurate_text <= 13.0 - 1.0
 
 
 @pytest.mark.asyncio
@@ -943,6 +984,149 @@ async def test_transcribe_returns_no_spans_for_an_utterance_without_words(monkey
     interpreter, client = _interpreter(monkeypatch, [], _labels())
     assert await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE) == []
     assert not client.chat.completions.calls  # No labelling call for an empty utterance.
+
+
+_MIXED_WORDS = [
+    {"word": " Hello", "start": 0.0, "end": 0.3},
+    {"word": " there", "start": 0.3, "end": 0.5},
+    {"word": " 운영", "start": 0.6, "end": 0.8},
+    {"word": " 기용", "start": 0.8, "end": 0.95},
+]
+
+
+def _accurate_interpreter(monkeypatch, words, labels: str, text):
+    interpreter, client = _interpreter(monkeypatch, words, labels)
+    client.audio.transcriptions.text = text
+    return interpreter, client
+
+
+@pytest.mark.asyncio
+async def test_single_language_span_takes_the_accurate_transcript(monkeypatch):
+    words = [{"word": " 운영", "start": 0.0, "end": 0.4}, {"word": " 기용", "start": 0.4, "end": 0.9}]
+    interpreter, client = _accurate_interpreter(
+        monkeypatch, words, _labels("ko", "ko"), "운영 비용을 줄였습니다.",
+    )
+    pcm = b"\x10\x20" * SAMPLE_RATE
+
+    spans = await interpreter.transcribe(pcm, vocabulary=("Airflow",))
+
+    assert _span_tuples(spans) == [("ko", "운영 비용을 줄였습니다.", 0, SAMPLE_RATE)]
+    (request,) = client.audio.transcriptions.text_calls
+    assert request["response_format"] == "text"
+    assert request["prompt"] == "Glossary: Airflow."
+    assert "language" not in request
+    _, wav_payload, _ = request["file"]
+    with wave.open(BytesIO(wav_payload), "rb") as source:
+        assert source.readframes(source.getnframes()) == pcm
+
+
+@pytest.mark.asyncio
+async def test_code_switched_chunks_keep_whisper_text(monkeypatch):
+    # gpt-4o-transcribe translates or drops the minority language of mixed speech.
+    interpreter, _ = _accurate_interpreter(
+        monkeypatch, _MIXED_WORDS, _labels("en", "en", "ko", "ko"), "와주셔서 감사합니다. 운영 비용.",
+    )
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [(span.language, span.text) for span in spans] == [("en", "Hello there"), ("ko", "운영 기용")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("language", "text"), [
+    ("ko", "We cut operating costs."),         # translated into English
+    ("en", "운영 비용을 줄였습니다."),          # translated into Korean
+    ("en", "1234"),                           # no English letters at all
+])
+async def test_accurate_text_in_the_wrong_script_keeps_whisper_text(monkeypatch, caplog, language, text):
+    words = [{"word": " heard", "start": 0.0, "end": 0.9}]
+    interpreter, _ = _accurate_interpreter(monkeypatch, words, _labels(language), text)
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [(span.language, span.text) for span in spans] == [(language, "heard")]
+    assert "Accurate transcript unavailable, keeping whisper text: script_mismatch" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [RuntimeError("api down"), "", " ... ", "Glossary: Airflow."])
+async def test_unusable_accurate_transcript_keeps_whisper_text(monkeypatch, caplog, text):
+    words = [{"word": " 운영", "start": 0.0, "end": 0.4}, {"word": " 기용", "start": 0.4, "end": 0.9}]
+    interpreter, _ = _accurate_interpreter(monkeypatch, words, _labels("ko", "ko"), text)
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE, vocabulary=("Airflow",))
+
+    assert [(span.language, span.text) for span in spans] == [("ko", "운영 기용")]
+    assert "Accurate transcript unavailable, keeping whisper text" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_chunks_whisper_trimmed_as_noise_keep_whisper_text(monkeypatch, caplog):
+    # The text model has no silence scores: it would caption the noise whisper dropped.
+    words = [
+        {"word": " 안녕하세요", "start": 0.0, "end": 0.5},
+        {"word": " 자막", "start": 0.6, "end": 0.8},
+        {"word": " 제공", "start": 0.8, "end": 1.0},
+    ]
+    interpreter, client = _accurate_interpreter(
+        monkeypatch, words, _labels("ko"), "안녕하세요 시청해 주셔서 감사합니다",
+    )
+    client.audio.transcriptions.response = SimpleNamespace(
+        words=words,
+        segments=[_text_segment(0.0, 0.5, " 안녕하세요"), _text_segment(0.6, 1.0, " 자막 제공")],
+    )
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [(span.language, span.text) for span in spans] == [("ko", "안녕하세요")]
+
+
+@pytest.mark.asyncio
+async def test_accurate_text_far_longer_than_whisper_keeps_whisper_text(monkeypatch, caplog):
+    words = [{"word": " 네", "start": 0.0, "end": 0.9}]
+    interpreter, _ = _accurate_interpreter(
+        monkeypatch, words, _labels("ko"), "네 그리고 다음 슬라이드로 넘어가 보겠습니다",
+    )
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [(span.language, span.text) for span in spans] == [("ko", "네")]
+    assert "keeping whisper text: longer_than_speech" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_accurate_transcript_timeout_keeps_whisper_text(monkeypatch, caplog):
+    monkeypatch.setattr(openai_timed, "_TRANSCRIBE_DEADLINE_SECONDS", 1.3)
+    words = [{"word": " 운영", "start": 0.0, "end": 0.4}]
+
+    async def never():
+        await asyncio.sleep(60)
+
+    interpreter, _ = _accurate_interpreter(monkeypatch, words, _labels("ko"), never)
+
+    spans = await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE)
+
+    assert [(span.language, span.text) for span in spans] == [("ko", "운영")]
+    assert "text_transcription_timeout" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_whisper_gate_drops_speechless_chunks_even_when_the_text_model_hears_words(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_text():
+        started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    interpreter, _ = _accurate_interpreter(monkeypatch, [], _labels(), slow_text)
+
+    assert await interpreter.transcribe(b"\x10\x20" * SAMPLE_RATE) == []
+    assert cancelled.is_set() or not started.is_set()
 
 
 @pytest.mark.asyncio

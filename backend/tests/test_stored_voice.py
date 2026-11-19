@@ -63,11 +63,11 @@ def test_mock_plan_is_valid_and_predicts_one_chunk_per_fixture(corpus):
     plan = sv.validate_plan(**plan_kwargs(corpus))
     described = plan.describe()
     assert [room["predicted_utterance_chunks"] for room in described["rooms"]] == [1, 1, 1]
-    assert [room["expected_provider_calls"] for room in described["rooms"]] == [8, 6, 6]
-    assert described["provider_calls"]["expected_total_without_retries"] == 20
+    assert [room["expected_provider_calls"] for room in described["rooms"]] == [9, 7, 7]
+    assert described["provider_calls"]["expected_total_without_retries"] == 23
     assert [room["max_recovery_stt_calls"] for room in described["rooms"]] == [3, 3, 3]
-    assert described["provider_calls"]["max_total_without_retries"] == 29
-    assert described["provider_calls"]["upper_bound_with_sdk_retries"] == 87
+    assert described["provider_calls"]["max_total_without_retries"] == 32
+    assert described["provider_calls"]["upper_bound_with_sdk_retries"] == 96
 
 
 @pytest.mark.parametrize(("overrides", "code"), [

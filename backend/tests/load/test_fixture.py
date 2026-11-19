@@ -260,7 +260,7 @@ async def test_both_provider_sdk_clients_use_same_exact_budget(settings, tmp_pat
 
     monkeypatch.setattr(httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.MockTransport(respond))
     live = replace(settings, provider_mode="live", live_provider_authorized=True, openai_api_key="offline-key",
-                   authorized_audio_fixture=str(fixture), provider_call_budget=4)
+                   authorized_audio_fixture=str(fixture), provider_call_budget=5)
     telemetry = ProviderTelemetry()
     provider = await _live_interpreter(live, telemetry)
     try:
@@ -268,10 +268,13 @@ async def test_both_provider_sdk_clients_use_same_exact_budget(settings, tmp_pat
         await provider.transcribe(sine_pcm(480))
         assert await provider.translate("hello", "ko") == "번역"
         assert await provider.synthesize("번역", "ko")
-        assert calls == ["/v1/audio/transcriptions", "/v1/chat/completions", "/v1/chat/completions", "/v1/audio/speech"]
+        # whisper timing + gpt-4o-transcribe text, labels, translation, speech.
+        # The two transcriptions run concurrently with labelling, so their order varies.
+        assert sorted(calls) == ["/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/transcriptions",
+                                 "/v1/chat/completions", "/v1/chat/completions"]
         with pytest.raises(Exception):
             await provider.translate("cannot leave budget", "ko")
-        assert telemetry.upstream_requests == len(calls) == 4
+        assert telemetry.upstream_requests == len(calls) == 5
         assert telemetry.upstream_rejected == 1
     finally:
         await provider.close()
