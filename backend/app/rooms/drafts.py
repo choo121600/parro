@@ -64,7 +64,8 @@ class DraftUpdate:
 
 
 class DraftStream(Protocol):
-    async def push(self, pcm: bytes) -> None: ...
+    async def push(self, pcm: bytes, min_rms: float = 0.0) -> None:
+        """Add open-utterance audio; ``min_rms`` is the room's current voicing level."""
 
     async def commit(self) -> None: ...
 
@@ -89,7 +90,7 @@ class DraftCaptioner:
         self._translate = translate
         self._publish = publish
         self._interval = interval
-        self._inbox: asyncio.Queue[bytes | object] = asyncio.Queue()
+        self._inbox: asyncio.Queue[tuple[bytes, float] | object] = asyncio.Queue()
         self._audio_pending = 0
         # Open utterance (commits issued) and its audio handed to the stream.
         self._open = 0
@@ -106,11 +107,11 @@ class DraftCaptioner:
             asyncio.create_task(self._guarded(self._translate_loop()), name="parro-draft-translate"),
         ]
 
-    def push(self, pcm: bytes) -> None:
+    def push(self, pcm: bytes, min_rms: float = 0.0) -> None:
         if self.enabled and pcm and self._audio_pending < DRAFT_AUDIO_BACKLOG_FRAMES:
             self._audio_pending += 1
             self._open_samples += len(pcm) // 2
-            self._inbox.put_nowait(pcm)
+            self._inbox.put_nowait((pcm, min_rms))
 
     def commit(self) -> None:
         # Commits are never dropped: they keep utterance numbering aligned.
@@ -171,7 +172,8 @@ class DraftCaptioner:
                 await self._stream.flush()
             else:
                 self._audio_pending -= 1
-                await self._stream.push(item)
+                pcm, min_rms = item
+                await self._stream.push(pcm, min_rms)
 
     async def _receive(self) -> None:
         async for update in self._stream.updates():

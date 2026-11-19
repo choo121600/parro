@@ -331,7 +331,8 @@ class AudioRuntime:
         # from timed transcription, never from the energy detector.
         signal = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
         rms = float(np.sqrt(np.mean(signal * signal)))
-        voiced = rms >= max(VOICED_RMS, NOISE_FLOOR_MARGIN * source.noise_floor)
+        voicing_rms = max(VOICED_RMS, NOISE_FLOOR_MARGIN * source.noise_floor)
+        voiced = rms >= voicing_rms
         source.noise_floor = track_noise_floor(source.noise_floor, rms, samples)
         if not source.buffer:
             if not voiced:
@@ -343,9 +344,9 @@ class AudioRuntime:
             source.pre_roll.clear()
             if source.drafts:
                 # Pre-roll plus the first voiced frame.
-                source.drafts.push(bytes(source.buffer) + pcm)
+                source.drafts.push(bytes(source.buffer) + pcm, voicing_rms)
         elif source.drafts:
-            source.drafts.push(pcm)
+            source.drafts.push(pcm, voicing_rms)
         source.buffer.extend(pcm)
         paused = source.silence_samples
         source.silence_samples = 0 if voiced else source.silence_samples + samples

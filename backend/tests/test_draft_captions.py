@@ -24,7 +24,7 @@ class FakeDraftStream:
         self.flushes = 0
         self.closed = False
 
-    async def push(self, pcm):
+    async def push(self, pcm, min_rms=0.0):
         self.frames += 1
         await self.updates_queue.put(DraftUpdate(self.utterance, f"draft {self.utterance} x{self.frames}"))
 
@@ -263,6 +263,43 @@ async def test_cumulative_stream_retranscribes_the_whole_utterance_and_replaces_
 
 
 @pytest.mark.asyncio
+async def test_cumulative_stream_skips_audio_below_the_rooms_voicing_level():
+    requests = []
+
+    async def transcribe(pcm):
+        requests.append(len(pcm) // 2)
+        return f"t{len(requests)}"
+
+    stream = CumulativeDraftStream(transcribe)
+    updates = stream.updates()
+    try:
+        # Loud enough for a quiet room, but only hum in a room whose voicing level is 1500.
+        await stream.push(tone(0.5), min_rms=1500)
+        await stream.push(tone(0.5, amplitude=2000), min_rms=1500)
+        assert await asyncio.wait_for(anext(updates), 1) == DraftUpdate(0, "t1", 24000)
+        assert requests == [24000]
+    finally:
+        await stream.close()
+
+
+@pytest.mark.asyncio
+async def test_captioner_forwards_the_voicing_level_to_the_stream():
+    levels = []
+
+    class Stream(FakeDraftStream):
+        async def push(self, pcm, min_rms=0.0):
+            levels.append(min_rms)
+
+    captioner = DraftCaptioner(Stream(), translate=lambda text, language: asyncio.sleep(0, text), publish=lambda *_: asyncio.sleep(0))
+    try:
+        captioner.push(tone(0.1), 900.0)
+        await settle()
+        assert levels == [900.0]
+    finally:
+        await captioner.close()
+
+
+@pytest.mark.asyncio
 async def test_cumulative_stream_runs_one_request_and_covers_new_audio_with_the_next():
     started = asyncio.Event()
     release = asyncio.Event()
@@ -358,7 +395,7 @@ class PauseDraftStream(FakeDraftStream):
         self.text = text
         self.samples = 0
 
-    async def push(self, pcm):
+    async def push(self, pcm, min_rms=0.0):
         self.samples += len(pcm) // 2
 
     async def commit(self):

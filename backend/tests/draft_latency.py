@@ -64,7 +64,7 @@ class WindowedDraftStream:
         self._closed = False
         self._texts: dict[int, str] = {}
 
-    async def push(self, pcm: bytes) -> None:
+    async def push(self, pcm: bytes, min_rms: float = 0.0) -> None:
         self._pending.extend(pcm)
         while len(self._pending) >= self._window_bytes:
             self._windows.append((self._utterance, bytes(self._pending[:self._window_bytes])))

@@ -55,10 +55,12 @@ class CumulativeDraftStream:
         self._audio = bytearray()
         self._unsent = 0
         self._flush = False
+        self._min_rms = DRAFT_MIN_RMS
         self._ready = asyncio.Event()
         self._closed = False
 
-    async def push(self, pcm: bytes) -> None:
+    async def push(self, pcm: bytes, min_rms: float = DRAFT_MIN_RMS) -> None:
+        self._min_rms = max(DRAFT_MIN_RMS, min_rms)
         self._audio.extend(pcm)
         self._unsent += len(pcm)
         if self._unsent >= self._step_bytes:
@@ -88,7 +90,7 @@ class CumulativeDraftStream:
             self._unsent = 0
             # A flush follows speech by definition (the runtime only flushes a
             # voiced utterance); its fresh audio is mostly the pause itself.
-            if not flush and _rms(fresh) < DRAFT_MIN_RMS:
+            if not flush and _rms(fresh) < self._min_rms:
                 continue  # Nothing new was said; silence invites hallucinated text.
             utterance, pcm = self._utterance, bytes(self._audio)
             try:
