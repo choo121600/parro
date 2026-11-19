@@ -61,10 +61,74 @@ The joined generation-10 to generation-12 reviews led to these follow-up changes
 - Recovered gap words are now filtered with Whisper's own skip rule: a recovered segment is dropped only when `no_speech_prob > 0.6` and `avg_logprob <= -1.0`.
 - Recovered words shorter than 0.02s are discarded before the merge, and recovered words labeled outside EN/KO are dropped after labeling. If span building still fails while recovered words are present, spans are rebuilt from the primary words and their labels, with no extra call. A primary word labeled unknown, or an empty primary group, still fails closed.
 - Recovered words that duplicate the adjacent primary words are dropped.
+
 - A recovery failure degrades to primary-only words with a code-only warning instead of stopping the room. Each degraded, skipped or partially dropped recovery increments the `recovery_degraded` event counter in `GET /api/rooms/{room_id}/state`. The count covers the current microphone connection, resets when a new connection opens, and can add two events for one chunk; it is not shown in the UI.
 - Recovery is skipped when less than about 10s of the 30s per-chunk deadline remains (an 8s labeling reserve plus a 2s minimum recovery timeout). The runtime and the provider share that deadline through `TRANSCRIBE_TIMEOUT_SECONDS` in `app/translation/timed.py`.
 
 These changes are verified offline only. The mock real-RTC run uses `TranscriptMockInterpreter`, which does not execute `openai_timed` recovery, so it proves only the harness and RTC path. `live-report-2.json` predates them: the remaining 4 of 40 authorized attempts are not enough for another live run, so no further live call was made. A stretched middle word can still hide a phrase; this remains a documented limitation.
+
+### Korean confirmed-caption accuracy (synthetic TTS + pink noise, not human speech)
+
+On whisper-1, Korean confirmed captions had a high error rate. In-container A/B on the production host: 8 Korean sentences × 2 voices, plus 4 mixed sentences × 2 voices, all through `transcribe()`. Results as character error rate (CER):
+
+| Set | Before | After |
+|---|---|---|
+| Korean, 30 dB SNR | 0.15–0.17 | 0.046–0.056 |
+| Korean, 10 dB SNR | 0.21–0.23 | 0.056–0.071 |
+| Mixed EN/KO | unchanged | unchanged |
+
+Two changes:
+
+- **gpt-4o-transcribe text for single-language chunks.** One extra STT request runs concurrently with whisper. whisper-1 still gates speech and provides timing and spans.
+  - Code-switched chunks keep whisper's text, because gpt-4o-transcribe translated or dropped the minority-language phrases. A gpt-4.1-mini span split failed verification on most mixed chunks and was removed.
+  - Accurate text in the wrong script for the span language also keeps whisper's text.
+- **Blank whisper word tokens are skipped.** whisper-1 emits `""` for the `%` in "30%". This used to void the whole utterance with `invalid_words`, which accounted for the before-change CER 1.0 maxima.
+
+Added p50 latency is about 0.1–0.6s. One single-language outlier took 11.0s.
+
+Noise guards (verified offline only; the production log has no caption history to replay):
+
+- A chunk where whisper dropped any word as silence, noise or a known invented phrase keeps whisper's trimmed text. gpt-4o-transcribe returns no per-word speech scores, so its text would bring the noise back (`test_chunks_whisper_trimmed_as_noise_keep_whisper_text`).
+- gpt-4o-transcribe text longer than 1.5× whisper's text plus 6 characters is treated as invented and whisper's text is kept, logged as `longer_than_speech` (`test_accurate_text_far_longer_than_whisper_keeps_whisper_text`).
+- Drafts use the confirmed path's noise-adapted voicing threshold, `max(180 RMS, 2.5 × noise floor)`, passed with each pushed frame. Background noise above the fixed 180 RMS floor no longer produces draft captions. A flush at a pause is still transcribed regardless of level. Speech right at the threshold in a noisy room can be skipped, as on the confirmed path (`tests/test_draft_captions.py`).
+
+### English caption translation and long-sentence segmentation (synthetic TTS + pink noise)
+
+Same clips, production `translate()` path (gpt-4o-mini with preceding-utterance context). gpt-4.1 graded each English caption against the intended source sentence: meaning fidelity 1–5, plus a flag when a listener would be misled.
+
+| Korean set | Mean score | Misleading captions |
+|---|---|---|
+| Perfect transcript (upper bound) | 5.00 | 0/8 |
+| Perfect transcript cut in half, each half translated (second with the first as context) | 4.38 | 0/8 |
+| 30 dB, before / after the STT change | 4.50 / 4.88 | 2/16 / 0/16 |
+| 10 dB, before / after | 4.00 / 4.44 | 4/16 / 2/16 |
+
+Mixed EN/KO: 30 dB 4.62 / 4.62, 10 dB 4.12 / 4.25. Remaining misleading captions come from misrecognized words (for example 배포→대표, rendered "representative pipeline") and whisper's hallucinated tails on noisy mixed chunks. Cutting a sentence in two costs about 0.6 points even with a perfect transcript.
+
+Segmentation change in `app/rooms/runtime.py`: the chunk bound grew from 8s to 12s (`MAX_INPUT_SECONDS`). A chunk that reaches the bound is now cut in the middle of its latest pause of at least 0.15s, when that pause lies in the chunk's second half; before, it was cut exactly at the bound, often mid-word. This change is verified offline only (`test_a_sentence_reaching_the_chunk_bound_splits_at_its_latest_breath`).
+
+Draft-aware endpointing (draft captions on): once a pause reaches 0.1s, the draft stream re-transcribes the utterance at once (`flush`, no full step needed). After 1.5s of speech, how long a pause ends the utterance depends on that draft, provided it covers the audio up to the pause:
+
+| Draft at the pause | Pause that ends the utterance |
+|---|---|
+| Reads as a finished sentence (Korean ending 다/요/죠/까; English ends in `.!?` after a content word) | 0.4s |
+| Reads as unfinished (connective ending, trailing comma, function word) | 1.5s |
+| Has not caught up yet | 1.2s |
+| Drafts off | unchanged: 0.75s, or 1.5s after a short fragment |
+
+A breath mid-sentence therefore no longer splits the sentence unless it lasts 1.5s. Offline coverage: `test_draft_text_decides_how_long_a_pause_ends_an_utterance`, `test_runtime_pause_length_follows_the_draft`, `test_sentence_end_reads_the_draft_ending`.
+
+Live check (`gpt-4o-mini-transcribe` drafts flushed at 0.1s of pause, audio paced in real time, run in the production backend container): 16 sentences (8 complete, 8 with a mid-sentence breath; Korean and English, two `gpt-4o-mini-tts` voices, 40 dB pink noise, 32 clips).
+
+| Measure | Draft-aware | Previous fixed 0.75s rule |
+|---|---|---|
+| Pause until the flushed draft covers the speech (n=46) | p50 0.90s, p95 1.28s, max 1.58s | — |
+| 1.0s mid-sentence breaths that split the sentence | 2/16 | 16/16 |
+| 0.8s mid-sentence breaths that split the sentence | 0/16 | 16/16 |
+| Sentence ends read as finished | 31/31 | — |
+| Pause before a finished sentence is confirmed | mean 0.94s, p50 0.92s, p95 1.20s | 0.75s |
+
+The draft round trip, not the 0.4s threshold, sets the confirmation delay, so a finished sentence confirms about 0.2s later on average than under the fixed rule (0.45s worst case); 1.2s caps the wait when the draft is late. Both remaining splits were the same English clause, which the draft model punctuated with a full stop ("…during the evening."). A 30 dB run was discarded: the harness gates speech on the fixed RMS threshold without the runtime's noise-floor tracking, so noise frames kept resetting the pause. Real human speech and noisy rooms remain unmeasured.
 
 ### G012 local capacity attempt (mock provider, loopback SFU)
 
@@ -150,7 +214,7 @@ Latest read-only Docker-exec SQLite comparison of persistent `/data/parro.db` wi
 | **AC1 — Admin access and restoration** | Admin login restores events/rooms and selection across refresh/relogin/restart; unauthenticated management refused. | **PASS (Stage 1).** Current G006 offline backend314passed/4skipped; XML7.921s versus stdout7.94s/32warnings. | `backend/`: explicitly empty provider keys/live flags before offline pytest; `artifacts/g006-api-offline-report.xml`. G001 checkpoint `b46cc6ff-d310-4eb7-981a-98607686f65d`; generation3 approval pending. |
 | **AC2 — Configurable events/rooms and preservation** | Admin can create the requested named room count, including a count other than three; results/errors are shown; refresh retains room IDs/QRs; existing meetup/event, room IDs, questions and translations remain; no universal three-room seed or destructive replacement. | **PASS (Stage 1); preservation audit PASS.** The fresh read-only audit retained 2 events, 6 rooms and 3 questions, including IDs/titles/relationships and event join-token/invite-hash references compared with the pre-audio backup. The audit did not disclose secret values. | From `backend/`: `OPENAI_API_KEY= GEMINI_API_KEY= uv run --extra dev pytest -q tests/test_auth.py tests/test_api.py tests/test_api_restart.py tests/test_events_qna.py`. UI evidence: artifact 425, normal browser E2E (2 passed). Preservation references: ledger events `a1036bd3-cf94-40c1-8136-9ec3627be9fa` (pre-change counts), `80d2077d-41ca-4834-b842-6809192558ad` (pre-audio backup/rebuild), and G003 checkpoint `d865eb75-84d4-4987-932a-e450ce4dae90` (fresh read-only audit). |
 | **AC3 — QR routing and room isolation** | Common QR opens event room selection; a room QR opens that exact room; moving rooms preserves correct event/room context and isolates lists/subscriptions. | **PASS (Stage 1) for UI routing/isolation.** The normal E2E covers QR creation/refresh and room-isolated questions. **Live media isolation remains separate:** the local decoded-tone test verifies selected room/language reception and teardown, not public or physical playback. | From `frontend/`: `npm run test:e2e`; local RTC component command: `PARRO_RTC_E2E=1 npm run test:rtc` (requires the local LiveKit service). Artifact 425: normal E2E 2 passed (36.0s), decoded local RTC 1 passed (19.9s). |
-| **AC4 — Scoped, revocable speaker invitations** | Only admin issues/revokes invites; role/URL tampering fails; revocation also fences an existing cookie, socket and replayed control. | **PASS (Stage 1) for invite flow; Stage 2 revocation/control evidence is component-level.** Stage 1 browser evidence covers invite exchange/revoke. Backend control/audio tests cover revocation and stale-generation rejection; no public deployment test was made. | From `backend/`: `OPENAI_API_KEY= GEMINI_API_KEY= uv run --extra dev pytest -q tests/test_auth.py tests/test_api.py tests/test_audio_routes.py tests/test_room_control.py`; from `frontend/`: `npm run test:e2e`. Evidence: artifact 425 and backend receipt artifact 458; control-specific ledger evidence `b0540b59-d595-4a60-9fd7-5db3dda3fc4f`. |
+| **AC4 — Scoped, revocable speaker invitations** | Only admin issues/revokes invites; role/URL tampering fails; revocation also fences an existing cookie, socket and replayed control. An invitation covers every room of its event: `POST /api/speaker/room` (speaker session + CSRF) revokes the current speaker session, which fences its microphone lease, and issues a new session scoped to the chosen room of the same event. Rooms of another event return 404. Revoking the invitation, or issuing a new one, fences moved sessions too. | **PASS (Stage 1) for invite flow; Stage 2 revocation/control evidence is component-level.** Stage 1 browser evidence covers invite exchange/revoke. Backend control/audio tests cover revocation and stale-generation rejection; no public deployment test was made. | From `backend/`: `OPENAI_API_KEY= GEMINI_API_KEY= uv run --extra dev pytest -q tests/test_auth.py tests/test_api.py tests/test_audio_routes.py tests/test_room_control.py` (room switch: `test_speaker_invite_picks_any_room_of_its_event_and_fences_the_previous_room`, `test_speaker_cannot_move_to_another_event_or_without_csrf`); from `frontend/`: `npm run test:e2e` (the three-room flow switches rooms, reloads, switches back, then revokes). Evidence: artifact 425 and backend receipt artifact 458; control-specific ledger evidence `b0540b59-d595-4a60-9fd7-5db3dda3fc4f`. |
 | **AC5 — Question-list refresh, hide, and scope** | Organizer/speaker lists update automatically; hide is reflected; a question ID from another room cannot be fetched or hidden by changing scope. | **PASS (Stage 1).** Normal E2E and backend API regression cover room isolation/hide and refreshed role views. This does not assert public deployment operation. | From `backend/`: `OPENAI_API_KEY= GEMINI_API_KEY= uv run --extra dev pytest -q tests/test_api.py tests/test_events_qna.py`; from `frontend/`: `npm run test:e2e`. Artifact 425 (2 normal E2E passed); G001 checkpoint `b46cc6ff-d310-4eb7-981a-98607686f65d`. |
 | **AC6 — Anonymous audience questions and retry** | Audience joins without a login; nickname is collected only with a question; sending/sent/failed is clear; offline/429/retry preserves the original text and does not duplicate submission. | **PASS (Stage 1).** The normal E2E includes question flow, room isolation and network-failure text preservation; backend API tests cover idempotency and scope. | From `backend/`: `OPENAI_API_KEY= GEMINI_API_KEY= uv run --extra dev pytest -q tests/test_api.py tests/test_events_qna.py`; from `frontend/`: `npm run test:e2e`. Artifact 425 (2 normal E2E passed); the exact network retry case is `frontend/e2e/event-flow.spec.ts` test “room count is configurable and network failure preserves question text”. |
 | **AC7 — Responsive/mobile-facing event flow** | QR, language, room movement and question submission are usable, with event/room/status made clear. A viewport emulation result must not be represented as physical-device evidence. | **PASS (Stage 1) for responsive browser viewport; physical iOS/Android use UNMEASURED.** The E2E/viewport proof is not handset, mobile-network or mobile-autoplay proof. | From `frontend/`: `npm run test:e2e`. Artifact 425 (normal E2E 2 passed); G001 checkpoint `b46cc6ff-d310-4eb7-981a-98607686f65d`. Physical-device acceptance has no receipt. |

@@ -100,10 +100,12 @@ handoff are documented in [Operations](docs/OPERATIONS.md#production-deployment-
 1. Sign in as organizer and reopen an existing event or create one with named
    rooms. The selected event/room is kept in the URL across refreshes.
 2. Share the event QR for room selection or a room QR for direct entry.
-3. Issue a room-specific speaker invitation. Its secret is shown only when
+3. Issue a speaker invitation from a room. Its secret is shown only when
    issued and exchanged from a URL fragment into a scoped session cookie.
    Revocation also invalidates existing speaker sessions. Never share this link
-   as the audience QR.
+   as the audience QR. The invitation covers every room of the event: the
+   speaker can switch rooms from the speaker page, which ends the previous
+   room's microphone and session.
 4. Audience members choose English or Korean without creating an account. A
    nickname is required only when submitting a question. Failed submissions
    retain their text; retrying the same request does not duplicate it.
