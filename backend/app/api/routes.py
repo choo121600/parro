@@ -68,6 +68,10 @@ class Exchange(Input):
     secret: str = Field(min_length=1, max_length=200)
 
 
+class SpeakerRoom(Input):
+    room_id: str = Field(min_length=1, max_length=200)
+
+
 class PostQuestion(Input):
     nickname: str = Field(min_length=1, max_length=80)
     text: str = Field(min_length=1, max_length=4000)
@@ -300,7 +304,7 @@ async def rooms(event_id: str, request: Request) -> list[dict]:
         if actor["role"] != "admin" and actor["event_id"] != event_id:
             fail(403, "event_scope", "This session belongs to another event.")
         values = await repo.list_sessions(request.app.state.db, event_id)
-        return [room for room in values if actor["role"] != "speaker" or room["id"] == actor["room_id"]]
+        return values
 
 
 @router.get("/rooms/{room_id}")
@@ -366,6 +370,25 @@ async def exchange(body: Exchange, request: Request, response: Response) -> dict
         except AuthError:
             fail(403, "access_denied", "The invitation cannot be used.")
     return _issue(request, response, actor)
+
+
+@router.post("/speaker/room")
+async def speaker_room(body: SpeakerRoom, request: Request, response: Response) -> dict:
+    async with request.app.state.db_lock:
+        actor = await _actor(request, ("speaker",), mutation=True)
+        previous = actor["room_id"]
+        try:
+            moved = await request.app.state.sessions.switch_speaker_room(actor["id"], body.room_id)
+        except InvalidInviteError:
+            fail(401, "session_expired", "Please open a valid invitation again.")
+        except ResourceNotFoundError:
+            fail(404, "room_not_found", "The room does not exist in this event.")
+    # Settle the old room: the revoked session no longer owns its source or control.
+    current = await request.app.state.rooms.settle(previous)
+    source = request.app.state.audio.inputs.get(previous)
+    if source and source.generation != current["source_generation"]:
+        await request.app.state.audio.reset(previous)
+    return _issue(request, response, moved)
 
 
 @router.get("/rooms/{room_id}/questions")

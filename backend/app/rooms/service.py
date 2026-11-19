@@ -115,11 +115,12 @@ class RoomService:
         cursor = await self._conn.execute(
             "SELECT a.id, a.role, a.event_id, a.room_id, a.participant_id, a.invite_id, "
             "a.admin_fingerprint, a.expires_at, a.revoked_at, "
-            "i.room_id AS invite_room_id, i.expires_at AS invite_expires_at, "
+            "ir.event_id AS invite_event_id, i.expires_at AS invite_expires_at, "
             "i.revoked_at AS invite_revoked_at, r.event_id AS room_event_id, "
             "p.event_id AS participant_event_id "
             "FROM access_sessions AS a "
             "LEFT JOIN speaker_invites AS i ON i.id=a.invite_id "
+            "LEFT JOIN sessions AS ir ON ir.id=i.room_id "
             "LEFT JOIN sessions AS r ON r.id=a.room_id "
             "LEFT JOIN participants AS p ON p.id=a.participant_id WHERE a.id=?",
             (actor_id,),
@@ -140,7 +141,8 @@ class RoomService:
             and row["room_event_id"] == event_id
             and row["invite_id"] is not None
             and row["participant_id"] is None
-            and row["invite_room_id"] == room_id
+            # The invitation covers its event; the session picks the room.
+            and row["invite_event_id"] == event_id
             and row["invite_revoked_at"] is None
             and cls._is_live_until(row["invite_expires_at"], now)
         )
@@ -294,6 +296,13 @@ class RoomService:
         async with self._transaction():
             event_id, now = await self._prepare(room_id)
             await self._actor_or_commit(actor, room_id, event_id, now, roles=("admin", "speaker", "audience"))
+            control, source = await self._state_rows(room_id)
+            return self._snapshot(room_id, control, source)
+
+    async def settle(self, room_id: str) -> dict:
+        """Fence revoked or expired leases now (a speaker left the room) and report the state."""
+        async with self._transaction():
+            await self._prepare(room_id)
             control, source = await self._state_rows(room_id)
             return self._snapshot(room_id, control, source)
 

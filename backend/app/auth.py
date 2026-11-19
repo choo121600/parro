@@ -217,10 +217,11 @@ class SessionService:
             "SELECT a.id, a.role, a.event_id, a.room_id, a.participant_id, a.invite_id, "
             "a.csrf_token, a.admin_fingerprint, a.expires_at, a.revoked_at, "
             "i.revoked_at AS invite_revoked_at, i.expires_at AS invite_expires_at, "
-            "i.room_id AS invite_room_id, r.event_id AS room_event_id, "
+            "ir.event_id AS invite_event_id, r.event_id AS room_event_id, "
             "p.event_id AS participant_event_id, p.role AS participant_role, p.chosen_language "
             "FROM access_sessions AS a "
             "LEFT JOIN speaker_invites AS i ON i.id=a.invite_id "
+            "LEFT JOIN sessions AS ir ON ir.id=i.room_id "
             "LEFT JOIN sessions AS r ON r.id=a.room_id "
             "LEFT JOIN participants AS p ON p.id=a.participant_id "
             "WHERE a.token_hash=?",
@@ -248,7 +249,7 @@ class SessionService:
             if (
                 row["invite_id"] is None
                 or row["invite_revoked_at"] is not None
-                or row["invite_room_id"] != row["room_id"]
+                or row["invite_event_id"] != row["event_id"]
                 or row["room_event_id"] != row["event_id"]
                 or row["room_id"] is None
                 or row["event_id"] is None
@@ -355,6 +356,58 @@ class SessionService:
                 room_id=invite["room_id"],
                 invite_id=invite["id"],
                 now=issued_at,
+            )
+            await self.conn.commit()
+            return issuance
+        except BaseException:
+            await self.conn.rollback()
+            raise
+
+    async def switch_speaker_room(self, session_id: str, room_id: str) -> dict:
+        """Move a live speaker session to another room of its invitation's event.
+
+        The invitation covers its whole event; each speaker session stays
+        scoped to one room. The old session is revoked and a fresh one minted,
+        so a source or control lease held in the previous room is fenced.
+        """
+        await self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = await self.conn.execute(
+                "SELECT a.id, a.event_id, a.invite_id, a.revoked_at, a.expires_at, "
+                "i.revoked_at AS invite_revoked_at, i.expires_at AS invite_expires_at, "
+                "ir.event_id AS invite_event_id "
+                "FROM access_sessions AS a "
+                "JOIN speaker_invites AS i ON i.id=a.invite_id "
+                "JOIN sessions AS ir ON ir.id=i.room_id "
+                "WHERE a.id=? AND a.role='speaker'",
+                (session_id,),
+            )
+            current = await cur.fetchone()
+            now = _utc_now()
+            if (
+                current is None
+                or current["revoked_at"] is not None
+                or _is_expired(current["expires_at"], now)
+                or current["invite_revoked_at"] is not None
+                or _is_expired(current["invite_expires_at"], now)
+                or current["invite_event_id"] != current["event_id"]
+            ):
+                raise InvalidInviteError("The speaker invitation is invalid.")
+            room = await repo.get_room(self.conn, room_id)
+            if room is None or room["event_id"] != current["event_id"]:
+                raise ResourceNotFoundError("The requested room does not exist in this event.")
+            await self.conn.execute(
+                "UPDATE access_sessions SET revoked_at=COALESCE(revoked_at, ?) WHERE id=?",
+                (_timestamp(now), session_id),
+            )
+            raw_session = secrets.token_urlsafe(32)
+            issuance = await self._insert_session(
+                raw_session=raw_session,
+                role="speaker",
+                event_id=current["event_id"],
+                room_id=room_id,
+                invite_id=current["invite_id"],
+                now=now,
             )
             await self.conn.commit()
             return issuance

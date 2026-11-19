@@ -125,3 +125,44 @@ def test_reissuing_invitation_ends_active_microphone_immediately(audio):
             socket.receive_json()
     assert room not in app.state.audio.inputs
     assert not c.get(f"/api/rooms/{room}/state", headers=admin).json()["source_ready"]
+
+
+def test_speaker_invite_picks_any_room_of_its_event_and_fences_the_previous_room(audio):
+    c, _, admin, event, rooms, invite, _, speaker = audio
+    first, second = rooms[0]["id"], rooms[1]["id"]
+    # The invitation covers the event: the speaker sees every room of it.
+    listed = c.get(f"/api/events/{event['id']}/sessions", headers=speaker).json()
+    assert {room["id"] for room in listed} == {room["id"] for room in rooms}
+    state = claim(c, first, speaker)
+    old_csrf = speaker["X-CSRF-Token"]
+
+    moved = c.post("/api/speaker/room", headers=speaker, json={"room_id": second})
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["room_id"] == second
+    speaker = {"X-Parro-Role": "speaker", "X-CSRF-Token": moved.json()["csrf_token"]}
+    assert speaker["X-CSRF-Token"] != old_csrf
+    # The new session is scoped to the chosen room only.
+    assert c.get(f"/api/rooms/{second}", headers=speaker).status_code == 200
+    assert c.get(f"/api/rooms/{first}", headers=speaker).status_code == 403
+    # The previous room's source lease belonged to the revoked session: fenced.
+    after = c.get(f"/api/rooms/{first}/state", headers=admin).json()
+    assert after["source_owner_id"] is None
+    assert after["source_generation"] > state["source_generation"]
+    claim(c, second, speaker)
+
+    # Revoking the invitation still fences the moved session.
+    assert c.post(f"/api/speaker-invites/{invite['id']}/revoke", headers=admin, json={}).status_code == 200
+    assert c.get(f"/api/rooms/{second}", headers=speaker).status_code == 401
+    assert c.post("/api/speaker/room", headers=speaker, json={"room_id": first}).status_code == 401
+
+
+def test_speaker_cannot_move_to_another_event_or_without_csrf(audio):
+    c, _, admin, _, rooms, _, _, speaker = audio
+    _, other_rooms = create(c, admin, ("Elsewhere",))
+    assert c.post("/api/speaker/room", headers=speaker, json={"room_id": other_rooms[0]["id"]}).status_code == 404
+    assert c.post("/api/speaker/room", headers=speaker, json={"room_id": "missing"}).status_code == 404
+    no_csrf = {"X-Parro-Role": "speaker"}
+    assert c.post("/api/speaker/room", headers=no_csrf, json={"room_id": rooms[1]["id"]}).status_code == 403
+    assert c.post("/api/speaker/room", headers=admin, json={"room_id": rooms[1]["id"]}).status_code == 403
+    # A failed move leaves the current session intact.
+    assert c.get(f"/api/rooms/{rooms[0]['id']}", headers=speaker).status_code == 200
