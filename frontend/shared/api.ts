@@ -276,8 +276,8 @@ export const api = {
     return request<EventInfo>("GET", `/events/${pathId(eventId)}`, { role: "admin", signal });
   },
 
-  listRooms(eventId: string, signal?: AbortSignal): Promise<RoomInfo[]> {
-    return request<RoomInfo[]>("GET", `/events/${pathId(eventId)}/sessions`, { role: "admin", signal });
+  listRooms(eventId: string, signal?: AbortSignal, role: "admin" | "speaker" = "admin"): Promise<RoomInfo[]> {
+    return request<RoomInfo[]>("GET", `/events/${pathId(eventId)}/sessions`, { role, signal });
   },
 
   getPublicEvent(publicToken: string, signal?: AbortSignal): Promise<PublicEventInfo> {
@@ -370,6 +370,12 @@ export const api = {
 
   speakerExchange(secret: string, signal?: AbortSignal): Promise<SessionInfo> {
     return request<SessionInfo>("POST", "/speaker/exchange", { role: "speaker", signal, body: { secret } })
+      .then((session) => rememberSession("speaker", session));
+  },
+
+  /** A speaker invitation covers its event; this moves the speaker session to another of its rooms. */
+  switchSpeakerRoom(roomId: string, signal?: AbortSignal): Promise<SessionInfo> {
+    return request<SessionInfo>("POST", "/speaker/room", { role: "speaker", csrf: true, signal, body: { room_id: roomId } })
       .then((session) => rememberSession("speaker", session));
   },
 

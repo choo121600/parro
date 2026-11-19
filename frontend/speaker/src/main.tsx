@@ -1,6 +1,6 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { api, ApiError, type Language, type Question, type SessionInfo, type SpeakerRoomInfo } from "../../shared/api";
+import { api, ApiError, type Language, type Question, type RoomInfo, type SessionInfo, type SpeakerRoomInfo } from "../../shared/api";
 import { RoomAudio } from "../../shared/RoomAudio";
 import "../../shared/styles.css";
 
@@ -47,6 +47,10 @@ function App() {
   const [invitationNavigation, setInvitationNavigation] = useState(0);
   // Organizer setting: with questions off the whole Q&A section disappears.
   const [questionsEnabled, setQuestionsEnabled] = useState(false);
+  // The invitation covers its whole event; the speaker picks the room they present in.
+  const [rooms, setRooms] = useState<RoomInfo[]>([]);
+  const [switching, setSwitching] = useState("");
+  const [switchError, setSwitchError] = useState("");
 
   useEffect(() => {
     const changed = () => setInvitationNavigation((value) => value + 1);
@@ -88,6 +92,42 @@ function App() {
   }, [invitationNavigation]);
 
   const roomId = session?.authenticated ? session.room_id ?? "" : "";
+  const eventId = session?.authenticated ? session.event_id ?? "" : "";
+
+  useEffect(() => {
+    if (!eventId) {
+      setRooms([]);
+      return;
+    }
+    const controller = new AbortController();
+    // Without the list the speaker simply stays in the invited room.
+    void api.listRooms(eventId, controller.signal, "speaker")
+      .then((result) => { if (!controller.signal.aborted) setRooms(result); })
+      .catch(() => { if (!controller.signal.aborted) setRooms([]); });
+    return () => controller.abort();
+  }, [eventId]);
+
+  async function selectRoom(nextRoomId: string) {
+    if (switching || nextRoomId === roomId) return;
+    setSwitching(nextRoomId);
+    setSwitchError("");
+    try {
+      const moved = await api.switchSpeakerRoom(nextRoomId);
+      setRoomContext(null);
+      setQuestions([]);
+      setSession(moved);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setSession(null);
+        setRoomContext(null);
+        setSessionError(errorText(error));
+      } else {
+        setSwitchError(errorText(error));
+      }
+    } finally {
+      setSwitching("");
+    }
+  }
 
   useEffect(() => {
     if (!roomId) {
@@ -170,6 +210,11 @@ function App() {
         {roomContext ? <section className="page-intro"><p className="eyebrow">{roomContext.event.name}</p><h1>{roomContext.room.title}</h1></section>
           : contextError ? <p className="notice error" role="alert">{t("방 정보를 불러오지 못했습니다", "Could not load the room")}: {contextError}</p>
           : <div className="card loading-state" role="status"><span className="loading-dot" />{t("방 정보 불러오는 중…", "Loading room…")}</div>}
+        {rooms.length > 1 && <section className="card" aria-labelledby="room-picker-title">
+          <div className="card-head"><div><h2 id="room-picker-title">{t("발표 방", "Presentation room")}</h2><p className="muted small">{t("방을 바꾸면 이전 방의 마이크 연결은 끊깁니다.", "Switching rooms disconnects the microphone from the previous room.")}</p></div></div>
+          <div className="room-picker" aria-label={t("발표 방 선택", "Choose the presentation room")}>{rooms.map((room) => <button key={room.id} className="room-choice" type="button" aria-pressed={roomId === room.id} onClick={() => void selectRoom(room.id)} disabled={Boolean(switching)}><span><strong>{room.title}</strong>{switching === room.id && <small>{t("이동 중…", "Switching…")}</small>}</span><span aria-hidden="true">{roomId === room.id ? "✓" : "›"}</span></button>)}</div>
+          {switchError && <p className="notice error" role="alert">{t("방을 바꾸지 못했습니다", "Could not switch rooms")}: {switchError}</p>}
+        </section>}
         {roomContext && <RoomAudio key={roomContext.room.id} roomId={roomContext.room.id} role="speaker" session={session} uiLanguage={UI} onState={(state) => setQuestionsEnabled(state.questions_enabled)} />}
 
         {roomContext && questionsEnabled && <section className="card" aria-labelledby="questions-title">

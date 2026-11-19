@@ -79,6 +79,17 @@ test("three-room event survives refresh, questions stay isolated, invites revoke
   await speaker.reload();
   await expect(speaker.locator(".question-card")).toHaveCount(1);
   await speaker.screenshot({ path: "test-results/speaker-stage1.png", fullPage: true });
+  // The invitation covers the event: the speaker moves between its rooms.
+  const roomPicker = speaker.getByLabel("발표 방 선택");
+  await expect(roomPicker.getByRole("button", { name: /Workshop/ })).toHaveAttribute("aria-pressed", "true");
+  await roomPicker.getByRole("button", { name: /Talk 1/ }).click();
+  await expect(speaker.getByRole("heading", { name: "Talk 1", exact: true })).toBeVisible();
+  await expect(speaker.locator(".question-card")).toContainText("[E2E] Talk 1");
+  await speaker.reload();
+  await expect(speaker.getByRole("heading", { name: "Talk 1", exact: true })).toBeVisible();
+  await roomPicker.getByRole("button", { name: /Workshop/ }).click();
+  await expect(speaker.getByRole("heading", { name: "Workshop", exact: true })).toBeVisible();
+  await expect(speaker.locator(".question-card")).toContainText("[E2E] Workshop");
   await page.getByRole("button", { name: "질문 숨기기", exact: true }).click();
   await expect(page.locator(".question-card")).toHaveCount(0);
   await expect(speaker.locator(".question-card")).toHaveCount(0);
@@ -190,6 +201,8 @@ test("features turned off are absent from the audience and speaker pages", async
       body = role === "speaker"
         ? { authenticated: true, setup_required: false, role: "speaker", event_id: "event-1", room_id: "room-1", csrf_token: "fixture-csrf" }
         : { authenticated: true, setup_required: false, role: "audience", event_id: "event-1", chosen_language: "ko", csrf_token: "fixture-csrf" };
+    } else if (path === "/api/events/event-1/sessions") {
+      body = [{ id: "room-1", event_id: "event-1", title: "Main", is_live: true }];
     } else if (path === "/api/rooms/room-1") {
       body = { room: { id: "room-1", event_id: "event-1", title: "Main" }, event: { id: "event-1", name: "Captions only" }, settings };
     } else if (path.endsWith("/state")) {
