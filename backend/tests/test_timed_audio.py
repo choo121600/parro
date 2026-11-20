@@ -681,6 +681,21 @@ async def test_recovery_clip_holding_only_glossary_words_is_dropped(monkeypatch)
     assert [span.language for span in spans] == ["ko", "en"]
 
 
+def test_one_hangul_word_labelled_english_joins_the_korean_caption():
+    words = [openai_timed._Word(text, start, end) for text, start, end in (
+        (" 질문", 0.0, 0.4), (" 플리즈", 0.4, 0.8), (" 다음으로", 0.8, 1.2), (" Welcome", 1.2, 1.6), (" all", 1.6, 2.0),
+    )]
+    spans = openai_timed._spans_from_words(words, ["ko", "en", "ko", "en", "en"], 2 * SAMPLE_RATE)
+    assert [(span.language, span.text) for span in spans] == [("ko", "질문 플리즈 다음으로"), ("en", "Welcome all")]
+
+    leading = openai_timed._spans_from_words(words[1:3], ["en", "ko"], SAMPLE_RATE)
+    assert [(span.language, span.text, span.start_sample) for span in leading] == [("ko", "플리즈 다음으로", 0)]
+
+    # A one-word run in its own script is real code-switching and stays its own caption.
+    own = openai_timed._spans_from_words(words[2:4], ["ko", "en"], 2 * SAMPLE_RATE)
+    assert [span.language for span in own] == ["ko", "en"]
+
+
 class _RoutingProvider(_Provider):
     pass
 
@@ -1224,6 +1239,18 @@ GLOSSARY_TERMS = ["Airflow", "Dag", "Airflow Korea User Group", "Airflow 한국 
     ("Airflow, Dag.", ""),
     ("사용자 모임", ""),
     ("Airflow.", "Airflow."),
+    # A piece of an entry tacked onto speech in the other script is prompt; the
+    # full term, a piece the next word continues, or same-script speech stays.
+    ("이 프로젝트를 만들었대 Korea User Group", "이 프로젝트를 만들었대"),
+    ("Korea User Group 오늘은 시작합니다", "오늘은 시작합니다"),
+    ("We started it, 사용자 모임.", "We started it,"),
+    ("이건 Airflow Korea User Group", "이건 Airflow Korea User Group"),
+    ("Welcome to the Korea User Group", "Welcome to the Korea User Group"),
+    ("저희는 한국 사용자 모임", "저희는 한국 사용자 모임"),
+    # Word endings Whisper writes alone when a clip starts mid-word.
+    ("tion 그래서 시작했습니다", "그래서 시작했습니다"),
+    ("tion", ""),
+    ("Integration matters", "Integration matters"),
     # A decoding loop keeps one copy; a word said twice stays.
     ("Airflow Airflow Airflow Airflow 시작", "Airflow 시작"),
     ("감사합니다 감사합니다 감사합니다", "감사합니다"),

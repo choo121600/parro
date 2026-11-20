@@ -478,6 +478,7 @@ def _spans_from_words(
             groups.append((language, [word]))
         else:
             groups[-1][1].append(word)
+    groups = _absorb_single_words(groups)
 
     spans: list[TimedSpan] = []
     start_sample = 0
@@ -501,6 +502,39 @@ def _spans_from_words(
         )
         start_sample = end_sample
     return spans
+
+
+def _absorb_single_words(
+    groups: list[tuple[Language, list[_Word]]],
+) -> list[tuple[Language, list[_Word]]]:
+    """Fold a one-word English run written in Hangul into its neighbour.
+
+    Each run is captioned on its own line. Whisper sometimes spells an English
+    word inside Korean speech in Hangul ("플리즈"); labelled English, it became a
+    stray caption line of Korean text. It reads and translates fine as part of
+    the sentence around it. A one-word run in its own script ("Welcome") stays.
+    """
+    merged = [(language, list(words)) for language, words in groups]
+    while len(merged) > 1:
+        lone = next(
+            (
+                index for index, (language, words) in enumerate(merged)
+                if len(words) == 1 and language == "en" and _hangul(words[0].text)
+            ),
+            None,
+        )
+        if lone is None:
+            break
+        _, words = merged.pop(lone)
+        if lone > 0:
+            merged[lone - 1][1].extend(words)
+        else:
+            merged[0][1][:0] = words
+        # Neighbours of one language that now touch become one run.
+        index = max(lone - 1, 0)
+        if index + 1 < len(merged) and merged[index][0] == merged[index + 1][0]:
+            merged[index][1].extend(merged.pop(index + 1)[1])
+    return merged
 
 
 def _resolve_unknown_primary(labels: list[str], from_recovery: list[bool]) -> list[str]:
@@ -641,7 +675,74 @@ def _clean_hallucinations(texts: Sequence[str], vocabulary: Sequence[str]) -> li
         keep[index] = not loop[position]
     if vocabulary and _only_glossary_words([token for token, stays in zip(tokens, keep, strict=True) if stays], vocabulary):
         return [False] * len(tokens)
+    if vocabulary:
+        for index in _edge_glossary_fragment(tokens, keep, vocabulary):
+            keep[index] = False
+    for index, token in enumerate(tokens):
+        if token in _WORD_FRAGMENTS:
+            keep[index] = False
     return keep
+
+
+# Endings Whisper writes as a word of their own when a clip starts inside a
+# word ("integra|tion"); none is an English word by itself.
+_WORD_FRAGMENTS = frozenset({
+    "tion", "tions", "sion", "sions", "ment", "ments", "ness", "ity", "ities", "ture", "tures", "ing",
+})
+
+
+def _is_entry_piece(run: list[str], neighbour: str, leading: bool, entries: list[list[str]]) -> bool:
+    """Whether ``run`` is part, not all, of an entry, without the neighbour holding the rest.
+
+    A Korean particle glues to the term ("Group에서"), so a neighbour starting
+    (leading run) or ending (trailing run) with the entry's next word continues it.
+    """
+    length = len(run)
+    for entry in entries:
+        if len(entry) <= length:
+            continue
+        for offset in range(len(entry) - length + 1):
+            if entry[offset:offset + length] != run:
+                continue
+            if leading and offset + length < len(entry) and neighbour.startswith(entry[offset + length]):
+                continue
+            if not leading and offset > 0 and neighbour.endswith(entry[offset - 1]):
+                continue
+            return True
+    return False
+
+
+def _hangul(token: str) -> bool:
+    return any("\uac00" <= character <= "\ud7a3" for character in token)
+
+
+def _edge_glossary_fragment(tokens: list[str], keep: list[bool], vocabulary: Sequence[str]) -> list[int]:
+    """Indices of a glossary-entry piece Whisper tacked onto speech in another script.
+
+    On a trailing breath or a clip edge Whisper appends part of its prompt to a
+    real sentence ("…만들었대 Korea User Group"). A run at the start or end of the
+    transcript is dropped when it is two or more words of one entry but not the
+    whole entry, and its neighbouring word is in the other script; the full
+    term, or a piece of it inside same-script speech ("the Korea User Group"), stays.
+    """
+    entries = [parts for word in vocabulary if (parts := [t for t in _speech_tokens(word.split()) if t])]
+    kept = [index for index, stays in enumerate(keep) if stays and tokens[index]]
+    dropped: list[int] = []
+    for edge in (kept, kept[::-1]):
+        best = 0
+        for length in range(2, len(edge)):
+            run = [tokens[index] for index in edge[:length]]
+            if edge is not kept:
+                run.reverse()
+            neighbour = tokens[edge[length]]
+            script = _hangul(run[0])
+            if _hangul(neighbour) == script or any(_hangul(token) != script for token in run):
+                continue
+            leading = edge is kept
+            if run not in entries and _is_entry_piece(run, neighbour, leading, entries):
+                best = length
+        dropped.extend(edge[:best])
+    return dropped
 
 
 def _only_glossary_words(tokens: Sequence[str], vocabulary: Sequence[str]) -> bool:
