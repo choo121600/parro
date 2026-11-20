@@ -639,7 +639,23 @@ def _clean_hallucinations(texts: Sequence[str], vocabulary: Sequence[str]) -> li
     keep = [False] * len(tokens)
     for position, index in enumerate(kept):
         keep[index] = not loop[position]
+    if vocabulary and _only_glossary_words([token for token, stays in zip(tokens, keep, strict=True) if stays], vocabulary):
+        return [False] * len(tokens)
     return keep
+
+
+def _only_glossary_words(tokens: Sequence[str], vocabulary: Sequence[str]) -> bool:
+    """Whether a whole transcript is nothing but glossary words, two or more of them.
+
+    Whisper fills a short or unclear clip with a piece of its prompt ("Korea
+    User Group"); a real mention of a term comes with other words around it.
+    A lone word ("Airflow") stays: it is a plausible short reply.
+    """
+    spoken = [token for token in tokens if token]
+    if len(spoken) < 2:
+        return False
+    glossary = {"glossary", *(token for word in vocabulary for token in _speech_tokens(word.split()) if token)}
+    return all(token in glossary for token in spoken)
 
 
 def _clean_words(words: list[_Word], vocabulary: Sequence[str]) -> list[_Word]:
@@ -793,8 +809,15 @@ class OpenAITimedInterpreter:
                 recovered = await self._recover_regions(
                     pcm, words, regions, min(_TRANSCRIPTION_TIMEOUT_SECONDS, budget), prompt,
                 )
-                # Short gap clips are where Whisper most often repeats its prompt.
-                cleaned = _clean_words(recovered, vocabulary)
+                # Short gap clips are where Whisper most often repeats its prompt;
+                # each clip is judged on its own words.
+                cleaned = [
+                    word
+                    for start, end in regions
+                    for word in _clean_words(
+                        [word for word in recovered if start <= word.start and word.end <= end], vocabulary,
+                    )
+                ]
                 trimmed = trimmed or len(cleaned) < len(recovered)
                 recovered = cleaned
         tagged = sorted(

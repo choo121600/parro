@@ -663,6 +663,24 @@ async def test_recovered_words_duplicating_adjacent_primary_words_are_dropped(mo
     ]
 
 
+@pytest.mark.asyncio
+async def test_recovery_clip_holding_only_glossary_words_is_dropped(monkeypatch):
+    pcm = _voiced(_CODE_SWITCHED)
+    script = {
+        round(3.5 * SAMPLE_RATE): _KO_PRIMARY,
+        # The head clip is a piece of the prompt; the tail clip is real speech.
+        round(1.05 * SAMPLE_RATE): _words((" Korea", 0.1, 0.4), (" User", 0.4, 0.7), (" Group", 0.7, 1.0)),
+        round(1.0 * SAMPLE_RATE): _words((" Thank", 0.1, 0.4), (" you.", 0.4, 0.7)),
+    }
+    interpreter, client = _scripted_interpreter(monkeypatch, script, _labels("ko", "ko", "en", "en"))
+
+    spans = await interpreter.transcribe(pcm, vocabulary=GLOSSARY_TERMS)
+
+    user_words = json.loads(client.chat.completions.calls[0]["messages"][1]["content"])
+    assert [word["word"] for word in user_words] == [" 오늘", " 시작합니다.", " Thank", " you."]
+    assert [span.language for span in spans] == ["ko", "en"]
+
+
 class _RoutingProvider(_Provider):
     pass
 
@@ -1201,6 +1219,11 @@ GLOSSARY_TERMS = ["Airflow", "Dag", "Airflow Korea User Group", "Airflow 한국 
     ("Airflow Korea User Group에서 Airflow 이야기를 합니다", "Airflow Korea User Group에서 Airflow 이야기를 합니다"),
     ("Airflow Dag 만들기", "Airflow Dag 만들기"),
     ("Glossary 정리", "Glossary 정리"),
+    # A transcript that is only glossary words is a piece of the prompt; a lone term stays.
+    ("Korea User Group", ""),
+    ("Airflow, Dag.", ""),
+    ("사용자 모임", ""),
+    ("Airflow.", "Airflow."),
     # A decoding loop keeps one copy; a word said twice stays.
     ("Airflow Airflow Airflow Airflow 시작", "Airflow 시작"),
     ("감사합니다 감사합니다 감사합니다", "감사합니다"),
